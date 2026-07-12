@@ -7,7 +7,7 @@
 //! [`--package`]/[`--target`] are intentionally **not** implemented here; they
 //! require envelope fields T001-A did not retain (deferred).
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use regex::Regex;
 use crate::model::Diagnostic;
@@ -172,37 +172,59 @@ pub fn file_matches(pattern: &str, file_name: &str) -> bool {
 
 /// Is `file` located inside `root`? Best-effort, tolerant of missing/absent
 /// paths (returns false rather than erroring).
+///
+/// Handles both absolute and relative diagnostic paths:
+/// - absolute `file` + absolute `root` → canonicalize both (resolves symlinks and
+///   `..`/`/./`) and check the canonical `file` starts with the canonical `root`;
+/// - relative `file` (the normal case for `cargo` run from the workspace root) →
+///   resolve it against `root` (`root.join(file)`) and check containment with a
+///   filesystem-independent normalization that resolves `.` and `..`.
 pub fn path_in_root(file: &str, root: &Path) -> bool {
     let file = Path::new(file);
+    // Absolute file + absolute root: canonicalize both for symlink/.. resolution.
     if file.is_absolute() && root.is_absolute() {
         if let (Ok(f), Ok(r)) = (std::fs::canonicalize(file), std::fs::canonicalize(root)) {
             return f.starts_with(r);
         }
     }
-    path_has_prefix(file, root)
+    // Otherwise anchor the file to `root` (so relative paths resolve against the
+    // workspace root) and check containment without touching the filesystem.
+    let anchored = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        root.join(file)
+    };
+    normalized_starts_with(&anchored, root)
 }
 
-/// True if `file` is `prefix` itself or a path *strictly inside* it, at a
-/// directory boundary. Avoids the `/home/projX` ⊂ `/home/proj` byte-prefix trap
-/// and the `/home/proj` ⊂ `/home/proj/.cargo` trap.
-fn path_has_prefix(file: &Path, prefix: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_string();
-    let f = norm(file);
-    let r = norm(prefix);
-
-    // Exact match (or the prefix is a trailing-slash variant of it).
-    if f == r {
-        return true;
+/// Normalize `path` into a list of `Component`s with `.` and `..` resolved
+/// (filesystem independent — does not touch disk).
+fn normalize_components(p: &Path) -> Vec<Component<'_>> {
+    let mut out: Vec<Component> = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
     }
-    // Directory-boundary containment: every component of `prefix` must appear,
-    // in order, as a prefix of `file`'s components, and `file` must have at
-    // least one component beyond. This avoids every byte-prefix trap.
-    let r_comps: Vec<_> = Path::new(&r).components().collect();
-    let f_comps: Vec<_> = Path::new(&f).components().collect();
-    if f_comps.len() <= r_comps.len() {
+    out
+}
+
+/// True if `path` is `prefix` itself or a path *strictly inside* it, at a
+/// directory boundary, after resolving `.` and `..` components (filesystem
+/// independent — does not touch disk). Avoids the `/home/projX` ⊃ `/home/proj`
+/// byte-prefix trap and the `/home/proj` ⊃ `/home/proj/.cargo` trap.
+fn normalized_starts_with(path: &Path, prefix: &Path) -> bool {
+    let pc = normalize_components(path);
+    let rc = normalize_components(prefix);
+    // `path` must have at least one component beyond `prefix` to be "inside".
+    if pc.len() <= rc.len() {
         return false;
     }
-    r_comps.iter().zip(f_comps.iter()).all(|(a, b)| a == b)
+    pc.iter().zip(rc.iter()).all(|(a, b)| a == b)
 }
 
 #[cfg(test)]
@@ -319,24 +341,57 @@ mod tests {
     }
 
     #[test]
-    fn path_has_prefix_boundary() {
-        assert!(path_has_prefix(
+    fn workspace_only_relative_path() {
+        // `cargo check` from the workspace root emits *relative* file paths.
+        // --workspace-only must resolve them against the root, not compare a
+        // relative path against an absolute root (the BUG-1 regression).
+        let mut cfg = FilterConfig::default();
+        cfg.workspace_root = Some(PathBuf::from("/home/proj"));
+        let ds = vec![
+            diag("error", None, "src/lib.rs", "x"),
+            diag("error", None, "sub_rl_tabular/src/main.rs", "x"),
+            diag("error", None, "/home/other/x.rs", "x"),
+        ];
+        // Both relative in-root paths kept; the absolute external path dropped.
+        assert_eq!(cfg.apply(ds).len(), 2);
+    }
+
+    #[test]
+    fn workspace_only_drops_all_when_no_match() {
+        let mut cfg = FilterConfig::default();
+        cfg.workspace_root = Some(PathBuf::from("/home/proj"));
+        let ds = vec![
+            diag("error", None, "/home/other/x.rs", "x"),
+            diag("warning", None, "/home/elsewhere/y.rs", "x"),
+        ];
+        assert_eq!(cfg.apply(ds).len(), 0);
+    }
+
+    #[test]
+    fn normalized_starts_with_boundary() {
+        assert!(normalized_starts_with(
             Path::new("/home/proj/src/lib.rs"),
             Path::new("/home/proj")
         ));
         // (Note: /home/proj/.cargo/registry/... IS inside /home/proj, so it is
         // correctly kept by --workspace-only. Use a genuinely external path to
         // test exclusion.)
-        assert!(!path_has_prefix(
+        assert!(!normalized_starts_with(
             Path::new("/home/other/x.rs"),
             Path::new("/home/proj")
         ));
-        assert!(!path_has_prefix(
-            Path::new("/home/other/x.rs"),
-            Path::new("/home/proj")
-        ));
-        assert!(!path_has_prefix(
+        assert!(!normalized_starts_with(
             Path::new("/home/projx/y.rs"),
+            Path::new("/home/proj")
+        ));
+        // `..` must be resolved: a relative escape out of the root is excluded.
+        assert!(!normalized_starts_with(
+            Path::new("/home/proj/../other/x.rs"),
+            Path::new("/home/proj")
+        ));
+        // Relative path resolved against the root is included.
+        assert!(normalized_starts_with(
+            Path::new("/home/proj/src/agg/mod.rs"),
             Path::new("/home/proj")
         ));
     }

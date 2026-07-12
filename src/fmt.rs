@@ -133,10 +133,23 @@ fn render_json(results: &[DedupedDiagnostic]) -> String {
 
 fn render_summary(results: &[DedupedDiagnostic], summary: &BuildDiagnostics) -> String {
     let mut out = String::new();
+
+    // Counts are derived from the *same* (filtered, deduped) `results` slice that
+    // feeds the histograms below, so the header always matches what is shown.
+    let mut errors = 0;
+    let mut warnings = 0;
+    for r in results {
+        if r.diagnostic.is_error() {
+            errors += 1;
+        } else if r.diagnostic.is_warning() {
+            warnings += 1;
+        }
+    }
+
     out.push_str(&format!(
         "errordash summary: {} error(s), {} warning(s) ({} lines skipped)\n",
-        summary.error_count(),
-        summary.warning_count(),
+        errors,
+        warnings,
         summary.skipped_lines,
     ));
 
@@ -251,6 +264,72 @@ mod tests {
         assert!(out.contains("by code:"));
         assert!(out.contains("E0308"));
         assert!(out.contains("src/a.rs"));
+    }
+
+    #[test]
+    fn summary_counts_match_histogram_after_filter() {
+        // BUG-2: the header counts must equal the histograms built from the same
+        // (post-filter) results slice — no "3 errors" next to an empty histogram.
+        let ds = vec![
+            mk("E0308", "src/a.rs", "x"),
+            mk("E0308", "src/a.rs", "y"),
+            mk("E0277", "src/b.rs", "z"),
+            mk("E0599", "src/c.rs", "w"),
+        ];
+        let dd: Vec<DedupedDiagnostic> = ds
+            .into_iter()
+            .map(|d| DedupedDiagnostic {
+                diagnostic: d,
+                locations: vec![],
+            })
+            .collect();
+        // Pre-filter totals (4 errors) deliberately differ from the filtered run
+        // (1 error kept) to prove the summary header tracks the results, not the
+        // raw collection totals.
+        let summary = BuildDiagnostics {
+            errors: vec![
+                mk("E0308", "src/a.rs", "x"),
+                mk("E0308", "src/a.rs", "y"),
+                mk("E0277", "src/b.rs", "z"),
+                mk("E0599", "src/c.rs", "w"),
+            ],
+            warnings: vec![],
+            skipped_lines: 0,
+            total_lines: 4,
+            recognized_lines: 4,
+        };
+        // Keep only E0308 -> 2 results.
+        let kept: Vec<DedupedDiagnostic> = dd
+            .into_iter()
+            .filter(|r| r.diagnostic.code.as_deref() == Some("E0308"))
+            .collect();
+        let out = render_summary(&kept, &summary);
+        assert!(out.contains("2 error(s)"), "header must reflect filtered count, got:\n{out}");
+        // Histogram must also show E0308 with a count of 2 (matching the header).
+        assert!(
+            out.contains("     2  E0308"),
+            "code histogram must match header, got:\n{out}"
+        );
+        assert!(out.contains("src/a.rs"));
+    }
+
+    #[test]
+    fn summary_empty_when_filter_drops_all() {
+        // A filter that drops everything must yield a consistent empty summary.
+        let dd: Vec<DedupedDiagnostic> = vec![];
+        let summary = BuildDiagnostics {
+            errors: vec![mk("E0308", "src/a.rs", "x")],
+            warnings: vec![],
+            skipped_lines: 0,
+            total_lines: 1,
+            recognized_lines: 1,
+        };
+        let out = render_summary(&dd, &summary);
+        assert!(out.contains("0 error(s)"));
+        assert!(out.contains("0 warning(s)"));
+        // No histogram rows (other than the headers).
+        assert!(!out.contains("src/a.rs"));
+        assert!(!out.contains("E0308"));
     }
 
     #[test]

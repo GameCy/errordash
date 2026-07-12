@@ -144,7 +144,17 @@ fn main() {
     }
 
     // Apply filter.
+    let input_count = all.len();
     let filtered = cfg.apply(all);
+
+    // BUG-1 guard: --workspace-only that silently empties the result is the
+    // trap the evaluator hit. Make the failure visible rather than silent.
+    if cli.workspace_only && cfg.workspace_root.is_some() && input_count > 0 && filtered.is_empty() {
+        eprintln!(
+            "errordash: --workspace-only dropped all {input_count} diagnostics; \
+             check the root (try --root <path>)"
+        );
+    }
 
     // Limit / first.
     let limited = if cli.first {
