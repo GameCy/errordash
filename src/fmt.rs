@@ -1,0 +1,273 @@
+//! Output formatting for filtered diagnostics.
+//!
+//! Four formats (plus `--no-ansi`):
+//! - `rendered` — verbatim `rendered` blocks.
+//! - `compact`  — one line per diagnostic.
+//! - `json`     — stable normalized JSON array.
+//! - `summary`  — counts + code histogram + per-file counts.
+
+use std::collections::BTreeMap;
+
+use strip_ansi_escapes::strip_str;
+use serde_json::json;
+
+use crate::collect::BuildDiagnostics;
+use crate::model::{DedupedDiagnostic, Diagnostic};
+
+/// The output format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Format {
+    #[default]
+    Rendered,
+    Compact,
+    Json,
+    Summary,
+}
+
+/// Render the final output for the filtered (and optionally deduped) result.
+pub fn render(
+    results: &[DedupedDiagnostic],
+    summary: &BuildDiagnostics,
+    format: Format,
+    no_ansi: bool,
+) -> String {
+    let body = match format {
+        Format::Rendered => render_rendered(results),
+        Format::Compact => render_compact(results),
+        Format::Json => render_json(results),
+        Format::Summary => render_summary(results, summary),
+    };
+
+    if no_ansi {
+        strip_str(&body)
+    } else {
+        body
+    }
+}
+
+/// Strip ANSI only from a single string (helper for `rendered` fallback).
+pub fn strip_ansi(s: &str) -> String {
+    strip_str(s)
+}
+
+fn compact_one(d: &Diagnostic) -> String {
+    let loc = d
+        .primary_span
+        .as_ref()
+        .map(|s| format!("{}:{}:{}", s.file_name, s.line_start, s.column_start))
+        .unwrap_or_else(|| "-".to_string());
+    let code = d.code.as_deref().unwrap_or("-");
+    format!("{} {} {} {}", loc, d.level.to_uppercase(), code, d.message)
+}
+
+fn render_compact(results: &[DedupedDiagnostic]) -> String {
+    let mut out = String::new();
+    for r in results {
+        let d = &r.diagnostic;
+        if r.locations.len() > 1 {
+            out.push_str(&format!(
+                "{}  ({} locations)\n",
+                compact_one(d),
+                r.locations.len()
+            ));
+            for label in r.location_labels() {
+                out.push_str(&format!("    at {}\n", label));
+            }
+        } else {
+            out.push_str(&compact_one(d));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn render_rendered(results: &[DedupedDiagnostic]) -> String {
+    let mut out = String::new();
+    for r in results {
+        let d = &r.diagnostic;
+        if let Some(rendered) = &d.rendered {
+            out.push_str(rendered);
+            if !rendered.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(&compact_one(d));
+            out.push('\n');
+        }
+        if r.locations.len() > 1 {
+            out.push_str(&format!("  (occurs at {} locations)\n", r.locations.len()));
+            for label in r.location_labels() {
+                out.push_str(&format!("    at {}\n", label));
+            }
+        }
+    }
+    out
+}
+
+fn render_json(results: &[DedupedDiagnostic]) -> String {
+    let arr: Vec<serde_json::Value> = results
+        .iter()
+        .map(|r| {
+            let mut v = r.diagnostic.to_json();
+            if r.locations.len() > 1 {
+                let locs: Vec<serde_json::Value> = r
+                    .locations
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "file": s.file_name,
+                            "line": s.line_start,
+                            "column": s.column_start,
+                        })
+                    })
+                    .collect();
+                v.as_object_mut()
+                    .unwrap()
+                    .insert("locations".to_string(), serde_json::Value::Array(locs));
+            }
+            v
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::Value::Array(arr)).unwrap_or_default()
+}
+
+fn render_summary(results: &[DedupedDiagnostic], summary: &BuildDiagnostics) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "errordash summary: {} error(s), {} warning(s) ({} lines skipped)\n",
+        summary.error_count(),
+        summary.warning_count(),
+        summary.skipped_lines,
+    ));
+
+    // Code histogram (across the filtered, deduped results).
+    let mut by_code: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_file: BTreeMap<String, usize> = BTreeMap::new();
+    for r in results {
+        let code = r
+            .diagnostic
+            .code
+            .clone()
+            .unwrap_or_else(|| "<none>".to_string());
+        *by_code.entry(code).or_insert(0) += 1;
+        if let Some(s) = &r.diagnostic.primary_span {
+            *by_file.entry(s.file_name.clone()).or_insert(0) += 1;
+        }
+    }
+
+    out.push_str("\nby code:\n");
+    for (code, n) in by_code.iter() {
+        out.push_str(&format!("  {:>4}  {}\n", n, code));
+    }
+
+    out.push_str("\nby file:\n");
+    for (file, n) in by_file.iter() {
+        out.push_str(&format!("  {:>4}  {}\n", n, file));
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Diagnostic, Span};
+
+    fn mk(code: &str, file: &str, msg: &str) -> Diagnostic {
+        Diagnostic {
+            level: "error".into(),
+            message: msg.into(),
+            code: Some(code.into()),
+            primary_span: Some(Span {
+                file_name: file.into(),
+                line_start: 3,
+                line_end: 3,
+                column_start: 5,
+                column_end: 6,
+            }),
+            rendered: Some(format!("error[{}]: {}\n", code, msg)),
+        }
+    }
+
+    fn deduped_two() -> Vec<DedupedDiagnostic> {
+        // One representative diagnostic with two distinct locations.
+        let locations = vec![
+            Span {
+                file_name: "src/a.rs".into(),
+                line_start: 3,
+                line_end: 3,
+                column_start: 5,
+                column_end: 6,
+            },
+            Span {
+                file_name: "src/b.rs".into(),
+                line_start: 3,
+                line_end: 3,
+                column_start: 5,
+                column_end: 6,
+            },
+        ];
+        vec![DedupedDiagnostic {
+            diagnostic: mk("E0308", "src/a.rs", "boom"),
+            locations,
+        }]
+    }
+
+    #[test]
+    fn compact_shows_locations() {
+        let r = deduped_two();
+        let out = render_compact(&r);
+        assert!(out.contains("src/a.rs:3:5"));
+        assert!(out.contains("2 locations") || out.contains("(2 locations)") || out.contains("at src/b.rs"));
+    }
+
+    #[test]
+    fn json_has_locations_array() {
+        let r = deduped_two();
+        let out = render_json(&r);
+        assert!(out.contains("locations"));
+        assert!(out.contains("src/b.rs"));
+    }
+
+    #[test]
+    fn summary_counts() {
+        let ds = vec![mk("E0308", "src/a.rs", "x"), mk("E0308", "src/a.rs", "y")];
+        let dd: Vec<DedupedDiagnostic> = ds
+            .into_iter()
+            .map(|d| DedupedDiagnostic {
+                diagnostic: d,
+                locations: vec![],
+            })
+            .collect();
+        let summary = BuildDiagnostics {
+            errors: vec![mk("E0308", "src/a.rs", "x"), mk("E0308", "src/a.rs", "y")],
+            warnings: vec![],
+            skipped_lines: 0,
+            total_lines: 2,
+            recognized_lines: 2,
+        };
+        let out = render_summary(&dd, &summary);
+        assert!(out.contains("2 error(s)"));
+        assert!(out.contains("by code:"));
+        assert!(out.contains("E0308"));
+        assert!(out.contains("src/a.rs"));
+    }
+
+    #[test]
+    fn no_ansi_strips() {
+        let d = Diagnostic {
+            level: "error".into(),
+            message: "red".into(),
+            code: None,
+            primary_span: None,
+            rendered: Some("\u{1b}[31mred\u{1b}[0m".into()),
+        };
+        let dd = vec![DedupedDiagnostic {
+            diagnostic: d,
+            locations: vec![],
+        }];
+        let out = render(&dd, &BuildDiagnostics::default(), Format::Rendered, true);
+        assert!(!out.contains('\u{1b}'));
+        assert!(out.contains("red"));
+    }
+}

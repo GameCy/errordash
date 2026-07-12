@@ -1,14 +1,11 @@
 # errordash
 
-Collect Rust build diagnostics from the compiler's piped JSON output.
+Collect, filter, and shape Rust build diagnostics from the compiler's piped JSON output.
 
-`errordash` reads the newline-delimited JSON (NDJSON) that `cargo` or `rustc`
-emit, parses it, and collects the build's **errors and warnings** into a
-structured result. It is split into a **library** (all logic) and a thin
-**binary** (stdin → collect → summary).
-
-> Scope note: this is the ingestion foundation (ticket T001-A). Filtering,
-> output formats, exit-code fidelity, and autofix are planned in later tickets.
+`errordash` reads the newline-delimited JSON (NDJSON) that `cargo` or `rustc` emit,
+parses it, and collects the build's **errors and warnings** into a structured result
+that you can then **filter** and **re-format** for humans or agents. It is split into a
+**library** (all logic) and a thin **binary** (stdin → collect → filter → format).
 
 ## Usage
 
@@ -37,25 +34,124 @@ into the pipe.
 ### Colored rendered output
 
 Both `--message-format=json` and `--message-format=json-diagnostic-rendered-ansi`
-are accepted. The compiler's `rendered` block is stored verbatim (ANSI escapes,
-if any, are preserved).
+are accepted. The compiler's `rendered` block is stored verbatim; use `--no-ansi`
+to strip color codes from the output.
 
-## What it does today
+## What it does
 
-- Accepts **both** envelope formats:
+- Accepts **both** envelope formats and normalizes them into one `Diagnostic`:
   - cargo `{"reason":"compiler-message","message":{…}}`
   - raw rustc `{"$message_type":"diagnostic",…}`
-- Normalizes both into one `Diagnostic` (`level`, `message`, `code`,
-  primary span, `rendered`).
 - Skips non-diagnostic and unparseable lines without aborting.
-- Prints a summary: error / warning / skipped counts.
+- Collects **errors and warnings** (tagged by level).
+- If you forget `--message-format=json` (or pipe nothing), it reminds you.
 
-If you forget `--message-format=json`, `errordash` will notice that the input
-isn't compiler JSON (or is empty) and remind you.
+## Filtering
+
+Filter *types* combine with **AND**; multiple *values* within a type combine with
+**OR**.
+
+| Flag | Description |
+|---|---|
+| `--code E0308,E0277` | Keep only these diagnostic codes (comma- or space-separated; OR). |
+| `--exclude-code E0308` | Drop these codes (OR). |
+| `--file <glob\|substr>` | Keep diagnostics whose primary file matches (repeatable; OR). Globs (`**/agg/*.rs`) or substrings (`aggregator`). |
+| `--match "aggregator::" "sum()"` | Keep diagnostics whose message (or `rendered`) contains any of these substrings (OR). |
+| `--match-all` | Require **all** `--match` substrings (AND). |
+| `--match-re <regex>` | Keep diagnostics whose message matches the regex (repeatable; OR). |
+| `--level error\|warning` | Keep only the given levels (exact; OR). |
+| `--workspace-only` | Keep only diagnostics whose primary span is inside the workspace root (auto-detected from `CARGO_MANIFEST_DIR` / `cargo locate-project`; override with `--root <path>`). |
+| `--dedup` | Collapse repeating errors into **one entry** carrying **all their distinct locations** (e.g. when cargo emits the same error once per target). |
+| `--limit N` | Keep only the first N diagnostics after filtering. |
+| `--first` | Keep only the first diagnostic after filtering. |
+
+> `--package` / `--target` filters are **not** implemented yet (they require
+> envelope fields the current model does not retain).
+
+## Output formats
+
+Choose with `--format <name>` (default `rendered`):
+
+| Format | Description |
+|---|---|
+| `rendered` | The verbatim `rendered` blocks from the compiler. With `--dedup`, lists each error's locations. |
+| `compact` | One line per diagnostic: `file:line:col LEVEL CODE message`. |
+| `json` | A stable normalized JSON array of the filtered diagnostics (fields: `level`, `message`, `code`, `file`, `line`, `column`, `rendered`; plus `locations` when deduped). |
+| `summary` | Counts + a **histogram of codes** and **per-file counts** (the "epicenter" of the build). |
+
+`--no-ansi` strips ANSI color codes from any format.
+
+## Examples
+
+```bash
+# Only type errors, as compact lines
+cargo check --message-format=json | errordash --code E0308 --format compact
+
+# Errors mentioning a specific module, showing all their locations
+cargo check --message-format=json | errordash --match "aggregator::" --dedup
+
+# Where are the errors concentrated? (code + file histogram)
+cargo check --message-format=json | errordash --format summary
+
+# Machine-readable, only inside the current workspace
+cargo check --message-format=json | errordash --workspace-only --format json
+
+# One error at a time (agent loop)
+cargo check --message-format=json | errordash --first --format compact
+```
+
+## How filters combine
+
+Understanding two rules explains every combination:
+
+1. **Different filter types are ANDed.** A diagnostic is kept only if it passes
+   *every* active filter type. Adding more types always *narrows* (never widens)
+   the result.
+2. **Multiple values within one type are ORed.** Within a single flag, any one
+   matching value keeps the diagnostic.
+
+So a query reads like: "keep diagnostics that are (`--code` A **or** B) **and**
+(`--file` X **or** Y) **and** (`--level` error) **and** (`--match` P **or** Q) …".
+
+```bash
+# AND across types, OR within each type:
+#   code is E0308 OR E0277
+#   AND file is under src/agg OR matches "core"
+#   AND level is error
+cargo check --message-format=json \
+  | errordash --code E0308,E0277 --file 'src/agg/*.rs' 'core' --level error
+```
+
+Result: only error-level diagnostics whose code is E0308 or E0277 **and** whose
+primary file is under `src/agg/` or contains `core`. If no diagnostic satisfies
+all gates at once, the output is simply empty — that is correct narrowing, not a
+conflict.
+
+### `--dedup` and `--limit` apply *after* filtering
+
+Filtering runs first, then `--dedup` merges repeats, then `--limit`/`--first`
+truncate. So `--limit 1` keeps the first entry *after* dedup, and `--dedup`
+shrinks the pool before limiting.
+
+### Notes on specific combinations
+
+- **`--code` already excludes everything else.** `--code E0308` keeps *only*
+  E0308; any `--exclude-code` naming a code outside that set is redundant (it
+  could never pass `--code` anyway). Don't mix `--code` and `--exclude-code` —
+  use one or the other. The only effect of combining them is when
+  `--exclude-code` names a code *inside* `--code` (e.g. `--code E0308,E0277
+  --exclude-code E0308`), which yields just E0277 (exclude is checked first).
+- **`--match` vs `--match-all`.** By default multiple `--match` substrings are
+  ORed ("contains any"). Add `--match-all` to require *all* of them ("contains
+  every"). `--match-all` with no `--match` values is a harmless no-op.
+- **`--workspace-only` without a detectable root.** If you're not inside a cargo
+  workspace and don't pass `--root`, the filter is disabled with a warning (it
+  degrades to "keep all") rather than silently emptying the result.
+- **Invalid `--match-re`** is skipped with a warning, not a fatal error.
 
 ## Notes / caveats
 
 - On a re-run, `cargo check` may emit **no** diagnostics for already-compiled
   crates (caching), so "0 errors" can mean "clean" *or* "nothing recompiled."
-- Exit code is currently always `0` on a normal run; meaningful exit codes are
-  planned for a later ticket.
+- Exit code is currently always `0` on a normal run; meaningful exit codes and a
+  `run` wrapper that owns the compiler invocation are planned for a later ticket.

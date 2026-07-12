@@ -9,7 +9,10 @@
 //! 2. A **normalized** [`Diagnostic`] (plus [`Span`]) that both envelope shapes
 //!    collapse into, so all downstream code is producer-agnostic.
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
+use serde_json::json;
 
 // ---------------------------------------------------------------------------
 // Normalized (public) model
@@ -42,6 +45,106 @@ impl Diagnostic {
     pub fn is_warning(&self) -> bool {
         self.level == "warning"
     }
+
+    /// Serialize to the stable normalized JSON shape used by `--format json`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let (file, line, column) = match &self.primary_span {
+            Some(s) => (
+                json!(s.file_name),
+                json!(s.line_start),
+                json!(s.column_start),
+            ),
+            None => (json!(null), json!(null), json!(null)),
+        };
+        json!({
+            "level": self.level,
+            "message": self.message,
+            "code": self.code,
+            "file": file,
+            "line": line,
+            "column": column,
+            "rendered": self.rendered,
+        })
+    }
+}
+
+/// A diagnostic after deduplication: one representative diagnostic together with
+/// all the distinct locations where the same error occurred.
+///
+/// Dedup collapses a repeating error (e.g. cargo emits it once per target) into
+/// a single entry while preserving every occurrence via [`locations`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DedupedDiagnostic {
+    /// The representative diagnostic (first occurrence).
+    pub diagnostic: Diagnostic,
+    /// Every distinct location where this error appeared.
+    pub locations: Vec<Span>,
+}
+
+impl DedupedDiagnostic {
+    /// Render all locations as `file:line:col` strings.
+    pub fn location_labels(&self) -> Vec<String> {
+        self.locations
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}:{}:{}",
+                    s.file_name, s.line_start, s.column_start
+                )
+            })
+            .collect()
+    }
+}
+
+/// Key used to decide whether two diagnostics are "the same" error.
+///
+/// Based on `(code, message, level, primary file)` — the file anchors the
+/// message so two errors with identical text in different files stay distinct.
+fn dedup_key(d: &Diagnostic) -> (String, String, String, String) {
+    let file = d
+        .primary_span
+        .as_ref()
+        .map(|s| s.file_name.clone())
+        .unwrap_or_default();
+    (
+        d.code.clone().unwrap_or_default(),
+        d.message.clone(),
+        d.level.clone(),
+        file,
+    )
+}
+
+/// Collapse a list of diagnostics so repeating errors appear once, with all
+/// their distinct locations aggregated into [`DedupedDiagnostic::locations`].
+pub fn dedup(diagnostics: Vec<Diagnostic>) -> Vec<DedupedDiagnostic> {
+    let mut groups: HashMap<(String, String, String, String), DedupedDiagnostic> =
+        HashMap::new();
+
+    for d in diagnostics {
+        let key = dedup_key(&d);
+        let loc = d.primary_span.clone();
+        match groups.get_mut(&key) {
+            Some(existing) => {
+                if let Some(span) = loc {
+                    if !existing.locations.contains(&span) {
+                        existing.locations.push(span);
+                    }
+                }
+            }
+            None => {
+                let locations = loc.into_iter().collect();
+                groups.insert(
+                    key,
+                    DedupedDiagnostic {
+                        diagnostic: d,
+                        locations,
+                    },
+                );
+            }
+        }
+    }
+
+    groups.into_values().collect()
 }
 
 /// The focal source location of a diagnostic.
@@ -139,5 +242,76 @@ impl RawDiagnostic {
             primary_span,
             rendered: self.rendered,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(level: &str, code: Option<&str>, file: &str, line: u32, msg: &str) -> Diagnostic {
+        Diagnostic {
+            level: level.into(),
+            message: msg.into(),
+            code: code.map(|c| c.into()),
+            primary_span: Some(Span {
+                file_name: file.into(),
+                line_start: line,
+                line_end: line,
+                column_start: 1,
+                column_end: 2,
+            }),
+            rendered: None,
+        }
+    }
+
+    #[test]
+    fn is_error_and_is_warning() {
+        let e = d("error", None, "a.rs", 1, "x");
+        assert!(e.is_error());
+        assert!(!e.is_warning());
+
+        let w = d("warning", None, "a.rs", 1, "x");
+        assert!(w.is_warning());
+        assert!(!w.is_error());
+
+        let ice = d("error: internal compiler error", None, "a.rs", 1, "x");
+        assert!(ice.is_error());
+    }
+
+    #[test]
+    fn to_json_shape() {
+        let diag = d("error", Some("E0308"), "a.rs", 2, "m");
+        let v = diag.to_json();
+        assert_eq!(v["level"], "error");
+        assert_eq!(v["code"], "E0308");
+        assert_eq!(v["file"], "a.rs");
+        assert_eq!(v["line"], 2);
+        assert_eq!(v["column"], 1);
+    }
+
+    #[test]
+    fn dedup_merges_locations() {
+        // Same code+message+file+level, different lines => one error, locations
+        // merged. An exact duplicate line is not double-counted.
+        let input = vec![
+            d("error", Some("E0308"), "src/agg.rs", 10, "boom"),
+            d("error", Some("E0308"), "src/agg.rs", 20, "boom"),
+            d("error", Some("E0308"), "src/agg.rs", 20, "boom"),
+        ];
+        let got = dedup(input);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].locations.len(), 2);
+        assert!(got[0].location_labels().iter().any(|l| l == "src/agg.rs:20:1"));
+    }
+
+    #[test]
+    fn dedup_keeps_distinct_errors_separate() {
+        let input = vec![
+            d("error", Some("E0308"), "a.rs", 1, "boom"),
+            d("error", Some("E0277"), "a.rs", 1, "boom"),
+            d("error", Some("E0308"), "b.rs", 1, "boom"), // different file
+        ];
+        assert_eq!(dedup(input).len(), 3);
     }
 }

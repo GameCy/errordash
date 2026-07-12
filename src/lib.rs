@@ -13,9 +13,13 @@
 //! producer-agnostic. See the crate ReadMe for usage.
 
 pub mod collect;
+pub mod filter;
+pub mod fmt;
 pub mod model;
 pub mod parse;
 
 pub use collect::{BuildDiagnostics, collect_from_reader};
-pub use model::{Diagnostic, Span};
+pub use filter::FilterConfig;
+pub use fmt::{Format, render};
+pub use model::{DedupedDiagnostic, Diagnostic, Span, dedup};
 pub use parse::{LineClass, classify_line, parse_line};
