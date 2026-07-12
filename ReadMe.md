@@ -7,6 +7,13 @@ parses it, and collects the build's **errors and warnings** into a structured re
 that you can then **filter** and **re-format** for humans or agents. It is split into a
 **library** (all logic) and a thin **binary** (stdin → collect → filter → format).
 
+> **I/O contract (read this first).** `errordash` is **stdin-only**: it reads the
+> piped compiler JSON from **stdin** and writes its output to **stdout**. Hints
+> and warnings (e.g. "you forgot `--message-format=json`") go to **stderr**. So
+> when capturing output programmatically, redirect **stdout** (e.g. `> out.json`)
+> and keep stderr separate. All filter/format flags must come **before** the pipe
+> (`|`), as arguments to `errordash`.
+
 ## Usage
 
 Pipe the compiler's JSON stream into `errordash` on **stdin**.
@@ -76,7 +83,7 @@ Choose with `--format <name>` (default `rendered`):
 |---|---|
 | `rendered` | The verbatim `rendered` blocks from the compiler. With `--dedup`, lists each error's locations. |
 | `compact` | One line per diagnostic: `file:line:col LEVEL CODE message`. |
-| `json` | A stable normalized JSON array of the filtered diagnostics (fields: `level`, `message`, `code`, `file`, `line`, `column`, `rendered`; plus `locations` when deduped). |
+| `json` | A stable normalized JSON array (one object per diagnostic) with these fields: `level` (string), `message` (string), `code` (string or `null`), `file` (absolute path string), `line` (primary span start, integer), `column` (primary span start, integer), `rendered` (compiler `rendered` block or `null`). When `--dedup` is used, each object also has `locations`: an array of `{ "file", "line", "column" }` for every distinct occurrence. This schema is intended to be stable for programmatic consumers. |
 | `summary` | Counts + a **histogram of codes** and **per-file counts** (the "epicenter" of the build). |
 
 `--no-ansi` strips ANSI color codes from any format.
@@ -99,6 +106,30 @@ cargo check --message-format=json | errordash --workspace-only --format json
 # One error at a time (agent loop)
 cargo check --message-format=json | errordash --first --format compact
 ```
+
+## For agents
+
+A copy-paste starting point: capture machine-readable diagnostics to a file,
+keeping only errors inside the current workspace.
+
+```bash
+cargo check --message-format=json 2>/dev/null \
+  | errordash --workspace-only --level error --format json > diagnostics.json
+# parse diagnostics.json (stable schema, see `json` above)
+```
+
+Notes when driving errordash programmatically:
+
+- **Output is on stdout; hints/warnings on stderr.** Redirect stdout to capture
+  results; let stderr flow to the user/logs.
+- **Flags precede the pipe** and follow `errordash`, not `cargo`.
+- **`--format json` is stable** — rely on the documented field names; `locations`
+  appears only when `--dedup` is passed.
+- **Exit code is always `0`** in the current version; do not branch on it. Detect
+  success via the parsed JSON (e.g. empty array = no matching diagnostics).
+- **Caching:** a clean `cargo check` may produce an empty stream. To guarantee a
+  fresh result, force a rebuild (e.g. `touch` a source file or `cargo clean`)
+  before piping.
 
 ## How filters combine
 
