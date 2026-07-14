@@ -3,12 +3,21 @@
 //! Reads the piped NDJSON from stdin, hands it to the library (collect →
 //! filter → dedup), and prints the chosen format. All logic lives in the
 //! library; this file only parses flags and renders.
+//!
+//! Two modes:
+//! - **capture** (default): read NDJSON from stdin, store the full pool to a
+//!   dash file, and print the formatted result to stdout.
+//! - **query** (`--dash-id`): load a previously stored dash and filter/format
+//!   it, without reading stdin.
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
 use clap::Parser;
-use errordash::{BuildDiagnostics, FilterConfig, Format, collect_from_reader, dedup, render};
+use errordash::{
+    BuildDiagnostics, FilterConfig, Format, collect_from_reader, resolve_workspace_root,
+    save, load, store_dir_default, run,
+};
 
 #[derive(Parser)]
 #[command(name = "errordash", about = "Collect and filter Rust build diagnostics from piped compiler JSON")]
@@ -70,6 +79,18 @@ struct Cli {
     /// Strip ANSI color codes from the output.
     #[arg(long)]
     no_ansi: bool,
+
+    /// Capture mode: do NOT store the diagnostics to disk (still prints output).
+    #[arg(long)]
+    no_store: bool,
+
+    /// Query mode: load a previously stored dash by id instead of reading stdin.
+    #[arg(long)]
+    dash_id: Option<String>,
+
+    /// Override the dash store directory (default: <workspace-root>/target/.errordash).
+    #[arg(long)]
+    store_dir: Option<PathBuf>,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, PartialEq, Eq, Default)]
@@ -95,121 +116,133 @@ impl From<FormatEnum> for Format {
 fn main() {
     let cli = Cli::parse();
 
-    // tty guard: nothing piped in.
-    if io::stdin().is_terminal() {
-        print_usage();
-        return;
-    }
+    // Resolve the store dir up front (used by both modes).
+    let store_dir = cli
+        .store_dir
+        .clone()
+        .unwrap_or_else(store_dir_default);
 
-    let result: BuildDiagnostics = collect_from_reader(io::stdin().lock());
-
-    // Input sanity hints (best-effort).
-    if result.is_empty_input() || result.looks_like_non_json_input() {
-        hint(&result);
-        // still print whatever the chosen format yields (likely empty).
-    }
-
-    // Combine errors + warnings into one pool to filter uniformly.
-    let mut all: Vec<errordash::Diagnostic> = Vec::new();
-    all.extend(result.errors.clone());
-    all.extend(result.warnings.clone());
-
-    // Build the filter config.
-    let mut cfg = FilterConfig::default();
-    cfg.codes = cli.code;
-    cfg.exclude_codes = cli.exclude_code;
-    cfg.files = cli.file;
-    cfg.matches = cli.r#match;
-    cfg.match_all = cli.match_all;
-    if !cli.match_re.is_empty() {
-        // Invalid regexes are rejected by clap-style handling: skip silently if
-        // any fails (we surface the first as a hint). We collect what compiles.
-        for pat in &cli.match_re {
-            match regex::Regex::new(pat) {
-                Ok(re) => cfg.match_res.push(re),
-                Err(e) => {
-                    eprintln!("errordash: invalid --match-re `{pat}`: {e}");
-                }
+    // Two modes differ only in where `all` (the full, unfiltered pool) comes
+    // from. Everything below (filter → dedup → limit → render) is shared.
+    let mut result: BuildDiagnostics = BuildDiagnostics::default();
+    let (all, query_root): (Vec<errordash::Diagnostic>, Option<PathBuf>) = if let Some(id) = &cli.dash_id {
+        // Query mode: load a stored dash, ignore stdin.
+        match load(&store_dir, id) {
+            Some(dash) => (dash.diagnostics, dash.root.map(PathBuf::from)),
+            None => {
+                eprintln!("errordash: no dash found for id `{id}` in {}", store_dir.display());
+                return;
             }
         }
-    }
-    cfg.levels = cli.level;
-    if cli.workspace_only {
-        match resolve_root(cli.root) {
-            Some(root) => cfg.workspace_root = Some(root),
-            None => eprintln!(
-                "errordash: --workspace-only: could not detect workspace root; filter disabled"
-            ),
+    } else {
+        // Capture mode: read NDJSON from stdin.
+        if io::stdin().is_terminal() {
+            print_usage();
+            return;
         }
-    }
 
-    // Apply filter.
+        result = collect_from_reader(io::stdin().lock());
+
+        // Input sanity hints (best-effort).
+        if result.is_empty_input() || result.looks_like_non_json_input() {
+            hint(&result);
+            // still print whatever the chosen format yields (likely empty).
+        }
+
+        // Combine errors + warnings into one pool to filter uniformly.
+        let mut all: Vec<errordash::Diagnostic> = Vec::new();
+        all.extend(result.errors.clone());
+        all.extend(result.warnings.clone());
+
+        // Persist the FULL pool (best-effort; never abort if storage is
+        // unavailable). Skipping an empty capture avoids writing useless dashes.
+        if !cli.no_store && !all.is_empty() {
+            match save(&store_dir, &all, resolve_workspace_root(None).as_deref()) {
+                Some(dash_id) => {
+                    let path = store_dir.join(errordash::id_to_filename(&dash_id));
+                    eprintln!(
+                        "errordash: stored in repo - dash id {dash_id}  ({})",
+                        path.display()
+                    );
+                }
+                None => eprintln!(
+                    "errordash: could not write dash store to {}; continuing without persistence",
+                    store_dir.display()
+                ),
+            }
+        }
+
+        (all, resolve_workspace_root(None))
+    };
+
+    // Translate the CLI flags into a filter configuration.
+    let cfg = build_filter_config(&cli, &query_root);
+
+    // Run the shared filter → dedup → limit → render pipeline (also exported by
+    // the library, so arx reuses identical behavior).
     let input_count = all.len();
-    let filtered = cfg.apply(all);
+    let out = errordash::run(
+        all,
+        &cfg,
+        cli.dedup,
+        cli.limit,
+        cli.first,
+        &result,
+        cli.format.into(),
+        cli.no_ansi,
+    );
 
-    // BUG-1 guard: --workspace-only that silently empties the result is the
-    // trap the evaluator hit. Make the failure visible rather than silent.
-    if cli.workspace_only && cfg.workspace_root.is_some() && input_count > 0 && filtered.is_empty() {
+    // BUG-1 guard: surface the silent-failure case instead of emitting nothing.
+    if out.workspace_dropped_all {
         eprintln!(
             "errordash: --workspace-only dropped all {input_count} diagnostics; \
              check the root (try --root <path>)"
         );
     }
 
-    // Limit / first.
-    let limited = if cli.first {
-        filtered.into_iter().take(1).collect()
-    } else if let Some(n) = cli.limit {
-        filtered.into_iter().take(n).collect()
-    } else {
-        filtered
-    };
-
-    // Dedup (merge locations) when requested.
-    let deduped: Vec<errordash::DedupedDiagnostic> = if cli.dedup {
-        dedup(limited)
-    } else {
-        limited
-            .into_iter()
-            .map(|d| errordash::DedupedDiagnostic {
-                diagnostic: d,
-                locations: vec![],
-            })
-            .collect()
-    };
-
-    let format: Format = cli.format.into();
-    let output = render(&deduped, &result, format, cli.no_ansi);
     let stdout = io::stdout();
-    let mut out = stdout.lock();
-    let _ = out.write_all(output.as_bytes());
-    let _ = out.flush();
+    let mut writer = stdout.lock();
+    let _ = writer.write_all(out.text.as_bytes());
+    let _ = writer.flush();
 }
 
-/// Resolve the workspace root for `--workspace-only`.
-fn resolve_root(override_root: Option<PathBuf>) -> Option<PathBuf> {
-    if let Some(r) = override_root {
-        return Some(r);
-    }
-    // 1. CARGO_MANIFEST_DIR (set when run as part of a crate build / in workspace).
-    if let Ok(dir) = std::env::var("CARGO_MANIFEST_DIR") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir));
-        }
-    }
-    // 2. Ask cargo where the workspace root is.
-    if let Ok(out) = std::process::Command::new("cargo")
-        .args(["locate-project", "--workspace", "--message-format", "plain"])
-        .output()
-    {
-        if out.status.success() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if let Some(parent) = std::path::Path::new(&p).parent() {
-                return Some(parent.to_path_buf());
+/// Translate the filter-relevant CLI flags into a [`FilterConfig`].
+///
+/// Kept in the binary (it knows about the clap `Cli`); the library exposes the
+/// resulting `FilterConfig` and [`errordash::run`] so consumers like `arx` can
+/// build a `FilterConfig` directly without going through clap.
+fn build_filter_config(cli: &Cli, query_root: &Option<PathBuf>) -> FilterConfig {
+    let mut cfg = FilterConfig::default();
+    cfg.codes = cli.code.clone();
+    cfg.exclude_codes = cli.exclude_code.clone();
+    cfg.files = cli.file.clone();
+    cfg.matches = cli.r#match.clone();
+    cfg.match_all = cli.match_all;
+    for pat in &cli.match_re {
+        match regex::Regex::new(pat) {
+            Ok(re) => cfg.match_res.push(re),
+            Err(e) => {
+                eprintln!("errordash: invalid --match-re `{pat}`: {e}");
             }
         }
     }
-    None
+    cfg.levels = cli.level.clone();
+    if cli.workspace_only {
+        // Prefer an explicit --root, then the dash's captured root (so queries
+        // re-filter against the original build root), then live detection.
+        let chosen = cli
+            .root
+            .clone()
+            .or_else(|| query_root.clone())
+            .or_else(|| resolve_workspace_root(None));
+        match chosen {
+            Some(root) => cfg.workspace_root = Some(root),
+            None => eprintln!(
+                "errordash: --workspace-only: could not detect workspace root; filter disabled"
+            ),
+        }
+    }
+    cfg
 }
 
 fn hint(result: &BuildDiagnostics) {
@@ -231,7 +264,8 @@ fn print_usage() {
         "errordash — collect and filter Rust build diagnostics from piped compiler JSON.\n\n\
          Usage:\n  \
          cargo check --message-format=json | errordash [--format compact] [--code E0308] ...\n  \
-         rustc --error-format=json foo.rs 2>&1 | errordash\n\n\
-         Reads NDJSON from stdin; nothing was piped in."
+         rustc --error-format=json foo.rs 2>&1 | errordash\n  \
+         errordash --dash-id D-017 [--code E0308] [--format summary] ...\n\n\
+         Reads NDJSON from stdin (or a stored dash via --dash-id); nothing was piped in."
     );
 }

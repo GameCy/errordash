@@ -17,9 +17,12 @@ pub mod filter;
 pub mod fmt;
 pub mod model;
 pub mod parse;
-
+pub mod store;
+pub mod pipeline;
 pub use collect::{BuildDiagnostics, collect_from_reader};
 pub use filter::FilterConfig;
 pub use fmt::{Format, render};
 pub use model::{DedupedDiagnostic, Diagnostic, Span, dedup};
 pub use parse::{LineClass, classify_line, parse_line};
+pub use store::{DashStore, DashStats, resolve_workspace_root, store_dir_default, save, load, id_to_filename, next_id};
+pub use pipeline::{RenderOutput, run};

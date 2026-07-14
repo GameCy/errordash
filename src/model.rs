@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 // ---------------------------------------------------------------------------
@@ -19,7 +19,7 @@ use serde_json::json;
 // ---------------------------------------------------------------------------
 
 /// A single normalized compiler diagnostic ("rendered + basics").
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     /// Severity as reported by the compiler, kept as a raw string because the
     /// docs warn new level values may appear (`"error"`, `"warning"`,
@@ -148,7 +148,7 @@ pub fn dedup(diagnostics: Vec<Diagnostic>) -> Vec<DedupedDiagnostic> {
 }
 
 /// The focal source location of a diagnostic.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
     pub file_name: String,
     pub line_start: u32,

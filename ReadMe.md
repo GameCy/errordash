@@ -1,6 +1,6 @@
 # errordash
 
-Collect, filter, and shape Rust build diagnostics from the compiler's piped JSON output.
+Collect, store, filter, and shape Rust build diagnostics from the compiler's piped JSON output.
 
 `errordash` reads the newline-delimited JSON (NDJSON) that `cargo` or `rustc` emit,
 parses it, and collects the build's **errors and warnings** into a structured result
@@ -85,7 +85,45 @@ Choose with `--format <name>` (default `rendered`):
 | `compact` | One line per diagnostic: `file:line:col LEVEL CODE message`. |
 | `json` | A stable normalized JSON array (one object per diagnostic) with these fields: `level` (string), `message` (string), `code` (string or `null`), `file` (**compiler-emitted path** — relative to the build root for `cargo` run from the workspace root, or absolute for some raw `rustc` invocations), `line` (primary span start, integer), `column` (primary span start, integer), `rendered` (compiler `rendered` block or `null`). When `--dedup` is used, each object also has `locations`: an array of `{ "file", "line", "column" }` for every distinct occurrence. This schema is intended to be stable for programmatic consumers. |
 | `summary` | Counts + a **histogram of codes** and **per-file counts** (the "epicenter" of the build). |
+## Dash store (capture & query)
 
+errordash can persist the diagnostics it collects to a *dash* file and replay
+filters against that file later — no recompile needed. This is handy when you
+want to slice the same error set many ways while iterating.
+
+### Capture
+
+Pipe the compiler JSON as usual. By default errordash stores the FULL,
+unfiltered pool to a dash and also prints the formatted output to stdout:
+
+    cargo build --message-format=json | errordash
+    # stderr: stored in repo - dash id D-017  (/target/.errordash/store-017.json)
+
+The stored id is printed to **stderr** (stdout stays machine-parseable). Each
+dash gets a sequential, zero-padded id (D-001, D-002, ...). Use --no-store to
+disable persistence (pure passthrough), and --store-dir <path> to override
+where dashes live.
+
+### Query
+
+Pass --dash-id <id> to read a stored dash instead of stdin, then apply any
+normal filter/format:
+
+    errordash --dash-id D-017 --code E0308,E0277
+    errordash --dash-id D-017 --file model.rs
+    errordash --dash-id D-017 --format summary
+
+All filters (--code, --exclude-code, --file, --match, --match-all,
+--match-re, --level, --workspace-only, --dedup, --limit, --first)
+and formats work exactly as on the live stream. For --workspace-only the
+original capture root is reused so relative-path containment matches the build.
+
+### Store location & schema
+
+Dashes live in <workspace-root>/target/.errordash/store-NNN.json by default
+(create_dir is best-effort; if it fails, capture still prints and just skips
+persistence). The JSON file is a stable DashStore with version, id,
+created_at, root, stats, and the full diagnostics array.
 `--no-ansi` strips ANSI color codes from any format.
 
 ## Examples

@@ -185,3 +185,174 @@ fn all(ds: &BuildDiagnostics) -> Vec<errordash::Diagnostic> {
     v.extend(ds.warnings.clone());
     v
 }
+
+/// Run the binary, returning (stdout, stderr).
+fn run_binary_full(args: &[&str], fixture_name: &str) -> (String, String) {
+    let exe = env!("CARGO_BIN_EXE_errordash");
+    let out = std::process::Command::new(exe)
+        .args(args)
+        .stdin(std::fs::File::open(format!(
+            "{}/fixtures/{}",
+            env!("CARGO_MANIFEST_DIR"),
+            fixture_name
+        ))
+        .unwrap())
+        .output()
+        .unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+/// A fresh, unique temp dir to use as the dash store dir.
+fn temp_store_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("errordash-store-{}-{}", tag, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// List dash files (store-*.json) in a store dir, sorted.
+fn store_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().starts_with("store-"))
+                .unwrap_or(false)
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Pull the `D-NNN` id out of the capture stderr line.
+fn extract_dash_id(stderr: &str) -> String {
+    stderr
+        .lines()
+        .find_map(|l| {
+            l.split("dash id ")
+                .nth(1)
+                .map(|rest| rest.split_whitespace().next().unwrap_or("").to_string())
+        })
+        .expect("capture should announce a dash id")
+}
+
+#[test]
+fn capture_stores_dash_and_prints_id() {
+    let dir = temp_store_dir("capture");
+    let (stdout, stderr) = run_binary_full(
+        &["--store-dir", dir.to_str().unwrap(), "--format", "compact"],
+        "sample-cargo-stream.ndjson",
+    );
+    // A dash file was created.
+    let files = store_files(&dir);
+    assert_eq!(files.len(), 1, "expected exactly one dash file");
+    // The id is announced on stderr.
+    assert!(stderr.contains("dash id D-"), "stderr was:\n{stderr}");
+    // Stdout still carries the formatted output.
+    assert!(!stdout.is_empty());
+    assert!(stdout.contains("E0308"));
+}
+
+#[test]
+fn capture_stores_full_unfiltered_pool() {
+    // Even when the printed view is filtered (--level error), the stored dash
+    // keeps the whole pool so later queries can re-filter freely.
+    let dir = temp_store_dir("full");
+    let (_, stderr) = run_binary_full(
+        &["--store-dir", dir.to_str().unwrap(), "--level", "error", "--format", "compact"],
+        "sample-cargo-stream.ndjson",
+    );
+    let id = extract_dash_id(&stderr);
+    let (out, _) = run_binary_full(
+        &["--dash-id", &id, "--store-dir", dir.to_str().unwrap(), "--format", "json"],
+        "sample-cargo-stream.ndjson",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    // Fixture has 2 errors + 1 warning = 3 total (full pool, not just errors).
+    assert_eq!(parsed.as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn query_by_dash_id_replays_code_filter() {
+    let dir = temp_store_dir("code");
+    let (_, stderr) = run_binary_full(
+        &["--store-dir", dir.to_str().unwrap(), "--format", "compact"],
+        "sample-cargo-stream.ndjson",
+    );
+    let id = extract_dash_id(&stderr);
+    let (out, _) = run_binary_full(
+        &[
+            "--dash-id",
+            &id,
+            "--store-dir",
+            dir.to_str().unwrap(),
+            "--code",
+            "E0432",
+            "--format",
+            "json",
+        ],
+        "sample-cargo-stream.ndjson",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    let arr = parsed.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["code"], "E0432");
+}
+
+#[test]
+fn query_by_dash_id_replays_file_filter() {
+    let dir = temp_store_dir("file");
+    let (_, stderr) = run_binary_full(
+        &["--store-dir", dir.to_str().unwrap(), "--format", "compact"],
+        "sample-cargo-stream.ndjson",
+    );
+    let id = extract_dash_id(&stderr);
+    let (out, _) = run_binary_full(
+        &[
+            "--dash-id",
+            &id,
+            "--store-dir",
+            dir.to_str().unwrap(),
+            "--file",
+            "aggregator",
+            "--format",
+            "json",
+        ],
+        "sample-cargo-stream.ndjson",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    let arr = parsed.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert!(arr[0]["file"].as_str().unwrap().contains("aggregator"));
+}
+
+#[test]
+fn capture_no_store_creates_no_file() {
+    let dir = temp_store_dir("nostore");
+    let _ = run_binary_full(
+        &["--store-dir", dir.to_str().unwrap(), "--no-store", "--format", "compact"],
+        "sample-cargo-stream.ndjson",
+    );
+    assert!(
+        store_files(&dir).is_empty(),
+        "no dash should be written with --no-store"
+    );
+}
+
+#[test]
+fn query_missing_dash_errors() {
+    let dir = temp_store_dir("missing");
+    let (_, stderr) = run_binary_full(
+        &["--dash-id", "D-999", "--store-dir", dir.to_str().unwrap()],
+        "sample-cargo-stream.ndjson",
+    );
+    assert!(
+        stderr.contains("no dash found"),
+        "stderr was:\n{stderr}"
+    );
+}
