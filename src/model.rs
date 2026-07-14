@@ -163,11 +163,18 @@ pub struct Span {
 
 /// The cargo envelope: `{ "reason": "...", "message": { <rustc diagnostic> } }`.
 ///
-/// Only `reason` and the nested `message` are modeled; everything else
-/// (`package_id`, `target`, `manifest_path`, ...) is ignored.
+/// `reason` and the nested `message` are modeled; `manifest_path` is retained
+/// (T001-E) so a member crate's relative `file_name` can be anchored to that
+/// crate's directory at parse time. Everything else (`package_id`, `target`,
+/// ...) is ignored.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CargoEnvelope {
     pub reason: String,
+    /// The building member crate's `Cargo.toml` path (absolute in practice).
+    /// Retained by T001-E to resolve relative `file_name`s; `None` for
+    /// non-`compiler-message` envelopes.
+    #[serde(default)]
+    pub manifest_path: Option<String>,
     /// Present on `reason == "compiler-message"` lines; absent otherwise.
     #[serde(default)]
     pub message: Option<RawDiagnostic>,

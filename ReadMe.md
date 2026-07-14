@@ -83,7 +83,7 @@ Choose with `--format <name>` (default `rendered`):
 |---|---|
 | `rendered` | The verbatim `rendered` blocks from the compiler. With `--dedup`, lists each error's locations. |
 | `compact` | One line per diagnostic: `file:line:col LEVEL CODE message`. |
-| `json` | A stable normalized JSON array (one object per diagnostic) with these fields: `level` (string), `message` (string), `code` (string or `null`), `file` (**compiler-emitted path** — relative to the build root for `cargo` run from the workspace root, or absolute for some raw `rustc` invocations), `line` (primary span start, integer), `column` (primary span start, integer), `rendered` (compiler `rendered` block or `null`). When `--dedup` is used, each object also has `locations`: an array of `{ "file", "line", "column" }` for every distinct occurrence. This schema is intended to be stable for programmatic consumers. |
+| `json` | A stable normalized JSON array (one object per diagnostic) with these fields: `level` (string), `message` (string), `code` (string or `null`), `file` (for `cargo` input: an **absolute path resolved against the emitting member crate's `manifest_path` directory** — a member built from `crates/foo` with a relative `file_name` becomes `<root>/crates/foo/<file_name>`; already-absolute paths are kept as-is; for raw `rustc` input: the compiler-emitted path, relative to the build root or absolute as rustc emitted it), `line` (primary span start, integer), `column` (primary span start, integer), `rendered` (compiler `rendered` block or `null`). When `--dedup` is used, each object also has `locations`: an array of `{ "file", "line", "column" }` for every distinct occurrence. This schema is intended to be stable for programmatic consumers. |
 | `summary` | Counts + a **histogram of codes** and **per-file counts** (the "epicenter" of the build). |
 ## Dash store (capture & query)
 
@@ -217,11 +217,13 @@ shrinks the pool before limiting.
   workspace and don't pass `--root`, the filter is disabled with a warning (it
   degrades to "keep all") rather than silently emptying the result.
 - **`--workspace-only` and relative paths.** `cargo check`/`build` run from the
-  workspace root emit **relative** `file` paths (e.g. `src/lib.rs`). errordash
-  resolves them against the detected root before the containment check, so
-  in-workspace diagnostics are kept. If `--workspace-only` drops *every*
-  diagnostic, a warning is printed to stderr (rather than silently producing
-  empty output) — check that the auto-detected root is correct, or pass
+  workspace root emit **relative** `file` paths (e.g. `src/lib.rs`). For a
+  **single crate** errordash anchors those against the detected workspace root;
+  for a **multi-package workspace** (`cargo ... --workspace`) each member is
+  resolved against *its own* `manifest_path` directory, so `crates/foo/src/lib.rs`
+  and `crates/bar/src/lib.rs` stay distinct and correct. If `--workspace-only`
+  drops *every* diagnostic, a warning is printed to stderr (rather than silently
+  producing empty output) — check that the auto-detected root is correct, or pass
   `--root <path>`.
 - **Invalid `--match-re`** is skipped with a warning, not a fatal error.
 

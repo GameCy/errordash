@@ -114,6 +114,69 @@ fn workspace_only_keeps_only_inside_root() {
     assert_eq!(outside.apply(all(&ds)).len(), 0);
 }
 
+/// A multi-crate workspace stream (T001-E): two member crates both emit a
+/// relative `src/lib.rs` under different `manifest_path`s, plus one out-of-tree
+/// member. Mirrors `cargo build --workspace`.
+fn multi_crate_workspace_stream() -> String {
+    [
+        r#"{"reason":"compiler-artifact","package_id":"foo 0.1.0","manifest_path":"/ws/crates/foo/Cargo.toml"}"#,
+        r#"{"reason":"compiler-message","package_id":"foo 0.1.0","manifest_path":"/ws/crates/foo/Cargo.toml","message":{"$message_type":"diagnostic","message":"boom in foo","code":{"code":"E0308","explanation":null},"level":"error","spans":[{"file_name":"src/lib.rs","byte_start":10,"byte_end":11,"line_start":2,"line_end":2,"column_start":5,"column_end":6,"is_primary":true}],"children":[],"rendered":"error[E0308]: boom in foo\n"}}"#,
+        r#"{"reason":"compiler-message","package_id":"bar 0.1.0","manifest_path":"/ws/crates/bar/Cargo.toml","message":{"$message_type":"diagnostic","message":"boom in bar","code":{"code":"E0277","explanation":null},"level":"error","spans":[{"file_name":"src/lib.rs","byte_start":10,"byte_end":11,"line_start":3,"line_end":3,"column_start":5,"column_end":6,"is_primary":true}],"children":[],"rendered":"error[E0277]: boom in bar\n"}}"#,
+        r#"{"reason":"compiler-message","package_id":"ext 0.1.0","manifest_path":"/other/Cargo.toml","message":{"$message_type":"diagnostic","message":"boom outside","code":{"code":"E0599","explanation":null},"level":"error","spans":[{"file_name":"src/lib.rs","byte_start":10,"byte_end":11,"line_start":4,"line_end":4,"column_start":5,"column_end":6,"is_primary":true}],"children":[],"rendered":"error[E0599]: boom outside\n"}}"#,
+        r#"{"reason":"build-finished","success":false}"#,
+    ]
+    .join("\n")
+}
+
+#[test]
+fn workspace_members_resolve_to_distinct_absolute_paths() {
+    // Two members both named `src/lib.rs` must resolve to distinct absolute
+    // paths anchored to their own manifest dirs (no collision).
+    let input = multi_crate_workspace_stream();
+    let ds = collect_from_reader(std::io::Cursor::new(&input));
+    let all = all(&ds);
+    assert_eq!(all.len(), 3);
+    let files: Vec<&str> = all
+        .iter()
+        .map(|d| d.primary_span.as_ref().unwrap().file_name.as_str())
+        .collect();
+    assert!(files.contains(&"/ws/crates/foo/src/lib.rs"));
+    assert!(files.contains(&"/ws/crates/bar/src/lib.rs"));
+    assert!(files.contains(&"/other/src/lib.rs"));
+    // Distinct — no collision.
+    assert_eq!(files.iter().collect::<std::collections::HashSet<_>>().len(), 3);
+}
+
+#[test]
+fn file_filter_selects_one_member() {
+    // `--file crates/foo` must now match the member crate's diagnostics
+    // (previously missed because the path was wrongly `<root>/src/lib.rs`).
+    let input = multi_crate_workspace_stream();
+    let ds = collect_from_reader(std::io::Cursor::new(&input));
+    let mut cfg = FilterConfig::default();
+    cfg.files = vec!["crates/foo".into()];
+    let kept = cfg.apply(all(&ds));
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        kept[0].primary_span.as_ref().unwrap().file_name,
+        "/ws/crates/foo/src/lib.rs"
+    );
+}
+
+#[test]
+fn workspace_only_keeps_members_drops_outside() {
+    // root = /ws: in-workspace members kept, the out-of-tree member dropped.
+    let input = multi_crate_workspace_stream();
+    let ds = collect_from_reader(std::io::Cursor::new(&input));
+    let mut cfg = FilterConfig::default();
+    cfg.workspace_root = Some(std::path::PathBuf::from("/ws"));
+    let kept = cfg.apply(all(&ds));
+    assert_eq!(kept.len(), 2);
+    assert!(kept
+        .iter()
+        .all(|d| d.primary_span.as_ref().unwrap().file_name.starts_with("/ws/")));
+}
+
 #[test]
 fn dedup_preserves_distinct_errors() {
     // Duplicate the first E0308 at a *different line in the same file*; dedup

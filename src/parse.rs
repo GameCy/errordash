@@ -48,10 +48,32 @@ pub fn classify_line(line: &str) -> LineClass {
     if let Some(reason) = obj.get("reason").and_then(Value::as_str) {
         if reason == "compiler-message" {
             match serde_json::from_value::<CargoEnvelope>(value) {
-                Ok(env) => match env.message {
-                    Some(raw) => return LineClass::Diagnostic(raw.normalize()),
-                    None => return LineClass::KnownNonDiagnostic,
-                },
+                Ok(env) => {
+                    // Retain `manifest_path` so we can anchor the member crate's
+                    // relative `file_name` to that crate's directory (T001-E).
+                    let manifest_path = env.manifest_path;
+                    match env.message {
+                        Some(raw) => {
+                            let mut d = raw.normalize();
+                            // Resolve a cargo diagnostic's `file_name` against the
+                            // directory of its own `manifest_path`. An already-absolute
+                            // `file_name` is returned unchanged by `Path::join`; a
+                            // relative one is anchored to the member crate directory
+                            // (e.g. `src/lib.rs` -> `<root>/crates/foo/src/lib.rs`).
+                            if let (Some(mp), Some(span)) =
+                                (manifest_path.as_deref(), d.primary_span.as_mut())
+                            {
+                                let base = std::path::Path::new(mp)
+                                    .parent()
+                                    .unwrap_or_else(|| std::path::Path::new(mp));
+                                let resolved = base.join(&span.file_name);
+                                span.file_name = resolved.to_string_lossy().to_string();
+                            }
+                            return LineClass::Diagnostic(d);
+                        }
+                        None => return LineClass::KnownNonDiagnostic,
+                    }
+                }
                 Err(_) => return LineClass::Unrecognized,
             }
         }
@@ -111,11 +133,42 @@ mod tests {
     }
 
     #[test]
-    fn parses_raw_rustc_warning() {
+    fn raw_rustc_relative_file_unchanged() {
         let d = parse_line(RUSTC_WARNING).expect("should parse a diagnostic");
         assert!(d.is_warning());
         assert_eq!(d.level, "warning");
         assert_eq!(d.code.as_deref(), Some("unused_variables"));
+        assert_eq!(d.primary_span.unwrap().file_name, "lib.rs");
+    }
+
+    // A cargo `compiler-message` from a workspace member crate, carrying a
+    // *relative* `file_name` and the member's `manifest_path` (T001-E).
+    const CARGO_MULTI_RELATIVE: &str = r#"{"reason":"compiler-message","package_id":"foo 0.1.0","manifest_path":"/ws/crates/foo/Cargo.toml","target":{"name":"foo"},"message":{"$message_type":"diagnostic","message":"mismatched types","code":{"code":"E0308","explanation":null},"level":"error","spans":[{"file_name":"src/lib.rs","byte_start":10,"byte_end":11,"line_start":2,"line_end":2,"column_start":5,"column_end":6,"is_primary":true}],"children":[],"rendered":"error[E0308]: mismatched\n"}}"#;
+
+    // Same envelope but with an already-absolute `file_name` (idempotence).
+    const CARGO_MULTI_ABSOLUTE: &str = r#"{"reason":"compiler-message","package_id":"foo 0.1.0","manifest_path":"/ws/crates/foo/Cargo.toml","target":{"name":"foo"},"message":{"$message_type":"diagnostic","message":"mismatched types","code":{"code":"E0308","explanation":null},"level":"error","spans":[{"file_name":"/abs/src/lib.rs","byte_start":10,"byte_end":11,"line_start":2,"line_end":2,"column_start":5,"column_end":6,"is_primary":true}],"children":[],"rendered":"error[E0308]: mismatched\n"}}"#;
+
+    #[test]
+    fn cargo_message_resolves_relative_file_via_manifest_path() {
+        let d = parse_line(CARGO_MULTI_RELATIVE).expect("should parse a diagnostic");
+        assert_eq!(
+            d.primary_span.unwrap().file_name,
+            "/ws/crates/foo/src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn cargo_message_keeps_absolute_file() {
+        let d = parse_line(CARGO_MULTI_ABSOLUTE).expect("should parse a diagnostic");
+        // Path::join leaves an already-absolute file_name unchanged.
+        assert_eq!(d.primary_span.unwrap().file_name, "/abs/src/lib.rs");
+    }
+
+    #[test]
+    fn raw_rustc_relative_file_not_manifest_resolved() {
+        // No `manifest_path` on raw rustc input -> relative path is untouched
+        // (BUG-1 root-anchoring behavior preserved downstream in filter.rs).
+        let d = parse_line(RUSTC_WARNING).expect("should parse a diagnostic");
         assert_eq!(d.primary_span.unwrap().file_name, "lib.rs");
     }
 
