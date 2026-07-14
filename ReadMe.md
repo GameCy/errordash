@@ -118,6 +118,27 @@ All filters (--code, --exclude-code, --file, --match, --match-all,
 and formats work exactly as on the live stream. For --workspace-only the
 original capture root is reused so relative-path containment matches the build.
 
+### As a library (no binary)
+
+Consumers that drive errordash *in process* (AI coding agents, `arx`, CI) can
+skip the CLI and stderr scraping. The library already exposes
+`collect_from_reader`, `save`/`load`, `run`, `FilterConfig`, and
+`resolve_workspace_root`; two small conveniences avoid boilerplate:
+
+- `errordash::capture(reader, store_dir, root) -> Option<(String, Vec<Diagnostic>)>`
+  — collect a JSON stream and persist the full pool in one call, returning the
+  dash id and the pool. Returns `None` for an empty stream (no empty dash).
+- `errordash::save_as(store_dir, id, diagnostics, root) -> Option<()>` — persist
+  with a caller-chosen id (e.g. a session or package name) instead of the auto
+  `D-NNN` sequence; `load(store_dir, id)` reads it back.
+
+After loading, build a `FilterConfig` and call `run(...)` for rendered text, or
+`cfg.apply(...)` (+ `dedup(...)`) for structured `Diagnostic`/`DedupedDiagnostic`
+lists. A missing dash is a `None` (handle by re-running cargo + capture); the
+BUG-1 guard surfaces via `RenderOutput.workspace_dropped_all`. See
+`Library-Integration.md` for the full integrator guide (capture/query flow,
+`cargo check` recommendation, and caveats).
+
 ### Store location & schema
 
 Dashes live in <workspace-root>/target/.errordash/store-NNN.json by default

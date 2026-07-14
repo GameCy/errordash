@@ -154,6 +154,34 @@ pub fn save(store_dir: &Path, diagnostics: &[Diagnostic], root: Option<&Path>) -
     }
 }
 
+/// Persist `diagnostics` as a dash with a **caller-chosen** id under
+/// `store_dir`.
+///
+/// Unlike [`save`], the id is supplied by the caller (e.g. a session name like
+/// `"sess-7"` or a package name like `"crates/foo"`) rather than auto-sequenced.
+/// The on-disk file is `store-<id>.json` — see [`id_to_filename`], which
+/// sanitizes/clamps the id exactly the way [`load`] resolves it back, so a
+/// round-trip works for any caller id. Returns `Some(())` on success, or `None`
+/// if the directory cannot be created or the write fails.
+pub fn save_as(
+    store_dir: &Path,
+    id: &str,
+    diagnostics: &[Diagnostic],
+    root: Option<&Path>,
+) -> Option<()> {
+    if std::fs::create_dir_all(store_dir).is_err() {
+        return None;
+    }
+    let store = DashStore::new(id.to_string(), diagnostics, root);
+    let path = store_dir.join(id_to_filename(id));
+    let serialized = serde_json::to_string_pretty(&store).ok()?;
+    if std::fs::write(&path, serialized).is_ok() {
+        Some(())
+    } else {
+        None
+    }
+}
+
 /// Load a dash by id from `store_dir`. Returns `None` if the file is missing or
 /// unparseable.
 pub fn load(store_dir: &Path, id: &str) -> Option<DashStore> {
@@ -221,6 +249,47 @@ mod tests {
         assert_eq!(dash.diagnostics[0].code.as_deref(), Some("E0308"));
         assert_eq!(dash.diagnostics[0].primary_span.as_ref().unwrap().file_name, "src/a.rs");
         assert_eq!(dash.diagnostics[0].rendered.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn save_as_then_load_round_trips() {
+        let dir = std::env::temp_dir().join("errordash-store-test-saveas");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let diags = vec![
+            diag("error", Some("E0308"), "src/a.rs"),
+            diag("warning", None, "src/b.rs"),
+        ];
+        // Caller-chosen id (digits + text), reused by `load`.
+        save_as(&dir, "sess-7", &diags, Some(Path::new("/ws"))).expect("save_as");
+        let dash = load(&dir, "sess-7").expect("load");
+        assert_eq!(dash.id, "sess-7");
+        assert_eq!(dash.diagnostics.len(), 2);
+        assert_eq!(dash.root.as_deref(), Some("/ws"));
+        assert_eq!(dash.stats.errors, 1);
+        assert_eq!(dash.stats.warnings, 1);
+        assert_eq!(dash.stats.total, 2);
+        // Full field equality after round-trip.
+        assert_eq!(dash.diagnostics[0].code.as_deref(), Some("E0308"));
+        assert_eq!(
+            dash.diagnostics[0].primary_span.as_ref().unwrap().file_name,
+            "src/a.rs"
+        );
+        assert_eq!(dash.diagnostics[0].rendered.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn save_as_sanitizes_non_numeric_id() {
+        // An id with no digits (e.g. a package name) still produces a usable,
+        // loadable file under the same sanitized name.
+        let dir = std::env::temp_dir().join("errordash-store-test-saveas-sanitize");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let diags = vec![diag("error", Some("E0308"), "src/a.rs")];
+        save_as(&dir, "crates/foo", &diags, None).expect("save_as");
+        let dash = load(&dir, "crates/foo").expect("load");
+        assert_eq!(dash.id, "crates/foo");
+        assert_eq!(dash.diagnostics.len(), 1);
     }
 
     #[test]

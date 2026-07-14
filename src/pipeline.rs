@@ -5,10 +5,14 @@
 //! rules (filters AND, values within a type OR; dedup after filter; limit/first
 //! after dedup; counts derived from the post-filter results).
 
-use crate::collect::BuildDiagnostics;
+use std::io::BufRead;
+use std::path::Path;
+
+use crate::collect::{BuildDiagnostics, collect_from_reader};
 use crate::filter::FilterConfig;
 use crate::fmt::{Format, render};
 use crate::model::{DedupedDiagnostic, Diagnostic, dedup};
+use crate::store::save;
 
 /// Output of [`run`].
 pub struct RenderOutput {
@@ -68,5 +72,71 @@ pub fn run(
     RenderOutput {
         text,
         workspace_dropped_all,
+    }
+}
+
+/// Collect a JSON diagnostic stream from `reader` and persist the full pool as a
+/// dash in one call, returning `(dash_id, pool)`.
+///
+/// This is the library equivalent of the CLI's capture mode, lifted out of the
+/// binary so a consumer (an AI agent, `arx`, CI) gets the dash id as a value
+/// instead of scraping it from stderr. The pool combines errors + warnings
+/// (exactly as the CLI does). An empty stream yields `None` and writes no dash.
+///
+/// Query the returned id later with [`crate::store::load`] + [`run`] (or
+/// `FilterConfig::apply`), which is the structured re-filter loop consumers use
+/// while iterating.
+pub fn capture(
+    reader: impl BufRead,
+    store_dir: &Path,
+    root: Option<&Path>,
+) -> Option<(String, Vec<Diagnostic>)> {
+    let result = collect_from_reader(reader);
+    let mut all: Vec<Diagnostic> = Vec::new();
+    all.extend(result.errors);
+    all.extend(result.warnings);
+    if all.is_empty() {
+        // Don't persist useless empty dashes.
+        return None;
+    }
+    let id = save(store_dir, &all, root)?;
+    Some((id, all))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::load;
+    use std::io::Cursor;
+
+    const SINGLE_ERROR: &str = r#"{"reason":"compiler-message","message":{"$message_type":"diagnostic","message":"boom","code":{"code":"E0308"},"level":"error","spans":[{"file_name":"src/a.rs","line_start":1,"line_end":1,"column_start":1,"column_end":2,"is_primary":true}],"children":[],"rendered":"error[E0308]: boom\n"}}"#;
+    const FINISHED: &str = r#"{"reason":"build-finished","success":false}"#;
+
+    fn temp_capture_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("errordash-capture-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn capture_stores_and_returns_id_and_pool() {
+        let dir = temp_capture_dir("id");
+        let stream = format!("{SINGLE_ERROR}\n{FINISHED}\n");
+        let (id, pool) = capture(Cursor::new(stream), &dir, None).expect("capture");
+        assert!(id.starts_with("D-"));
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].code.as_deref(), Some("E0308"));
+        // The dash was actually written and round-trips to the same pool.
+        let dash = load(&dir, &id).expect("load");
+        assert_eq!(dash.diagnostics, pool);
+    }
+
+    #[test]
+    fn capture_returns_none_for_empty_stream() {
+        let dir = temp_capture_dir("empty");
+        assert!(capture(Cursor::new(String::new()), &dir, None).is_none());
+        // No dash file written for an empty stream.
+        assert!(std::fs::read_dir(&dir).unwrap().count() == 0);
     }
 }

@@ -241,6 +241,62 @@ fn json_format_emits_array() {
     assert_eq!(parsed.as_array().unwrap().len(), 3);
 }
 
+/// End-to-end **library** flow (T001-F): no binary, no stderr scraping. Capture
+/// a stream into a dash, reload it, and re-filter with different `FilterConfig`s.
+#[test]
+fn library_capture_load_and_refilter() {
+    let dir = temp_store_dir("lib-flow");
+    let input = fixture("sample-cargo-stream.ndjson");
+
+    // capture() returns the dash id + full pool directly.
+    let (id, pool) = errordash::capture(std::io::Cursor::new(&input), &dir, None)
+        .expect("capture should return an id");
+    assert!(id.starts_with("D-"));
+    assert_eq!(pool.len(), 3);
+
+    // Reload the stored dash.
+    let dash = errordash::load(&dir, &id).expect("load");
+    assert_eq!(dash.diagnostics.len(), 3);
+
+    // File filter via the structured path (no rendering).
+    let mut cfg_file = FilterConfig::default();
+    cfg_file.files = vec!["aggregator".into()];
+    let only_agg = cfg_file.apply(dash.diagnostics.clone());
+    assert_eq!(only_agg.len(), 1);
+    assert_eq!(only_agg[0].code.as_deref(), Some("E0432"));
+
+    // Code filter via run() (rendered path), exercising RenderOutput.
+    let mut cfg_code = FilterConfig::default();
+    cfg_code.codes = vec!["E0308".into()];
+    let out = errordash::run(
+        dash.diagnostics.clone(),
+        &cfg_code,
+        false,
+        None,
+        false,
+        &errordash::BuildDiagnostics::default(),
+        Format::Json,
+        false,
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&out.text).expect("valid json");
+    assert_eq!(parsed.as_array().unwrap().len(), 1);
+
+    // BUG-1 guard is observable for a --workspace-only query that drops all.
+    let mut cfg_ws = FilterConfig::default();
+    cfg_ws.workspace_root = Some(std::path::PathBuf::from("/nonexistent/far/away/root"));
+    let dropped = errordash::run(
+        dash.diagnostics.clone(),
+        &cfg_ws,
+        false,
+        None,
+        false,
+        &errordash::BuildDiagnostics::default(),
+        Format::Json,
+        false,
+    );
+    assert!(dropped.workspace_dropped_all);
+}
+
 /// Combine errors + warnings into one pool, as the CLI does.
 fn all(ds: &BuildDiagnostics) -> Vec<errordash::Diagnostic> {
     let mut v = Vec::new();

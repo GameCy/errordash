@@ -24,5 +24,5 @@ pub use filter::FilterConfig;
 pub use fmt::{Format, render};
 pub use model::{DedupedDiagnostic, Diagnostic, Span, dedup};
 pub use parse::{LineClass, classify_line, parse_line};
-pub use store::{DashStore, DashStats, resolve_workspace_root, store_dir_default, save, load, id_to_filename, next_id};
-pub use pipeline::{RenderOutput, run};
+pub use store::{DashStore, DashStats, resolve_workspace_root, store_dir_default, save, save_as, load, id_to_filename, next_id};
+pub use pipeline::{RenderOutput, run, capture};
