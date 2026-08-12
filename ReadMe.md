@@ -4,8 +4,8 @@ Collect, store, filter, and shape Rust build diagnostics from the compiler's pip
 
 `errordash` reads the newline-delimited JSON (NDJSON) that `cargo` or `rustc` emit,
 parses it, and collects the build's **errors and warnings** into a structured result
-that you can then **filter** and **re-format** for humans or agents. It is split into a
-**library** (all logic) and a thin **binary** (stdin → collect → filter → format).
+that you can then **filter** and **re-format** for humans or agents. Its **binary**
+reads from stdin and writes to stdout (stdin → collect → filter → format).
 
 > **I/O contract (read this first).** `errordash` is **stdin-only**: it reads the
 > piped compiler JSON from **stdin** and writes its output to **stdout**. Hints
@@ -118,26 +118,6 @@ All filters (--code, --exclude-code, --file, --match, --match-all,
 and formats work exactly as on the live stream. For --workspace-only the
 original capture root is reused so relative-path containment matches the build.
 
-### As a library (no binary)
-
-Consumers that drive errordash *in process* (AI coding agents, `arx`, CI) can
-skip the CLI and stderr scraping. The library already exposes
-`collect_from_reader`, `save`/`load`, `run`, `FilterConfig`, and
-`resolve_workspace_root`; two small conveniences avoid boilerplate:
-
-- `errordash::capture(reader, store_dir, root) -> Option<(String, Vec<Diagnostic>)>`
-  — collect a JSON stream and persist the full pool in one call, returning the
-  dash id and the pool. Returns `None` for an empty stream (no empty dash).
-- `errordash::save_as(store_dir, id, diagnostics, root) -> Option<()>` — persist
-  with a caller-chosen id (e.g. a session or package name) instead of the auto
-  `D-NNN` sequence; `load(store_dir, id)` reads it back.
-
-After loading, build a `FilterConfig` and call `run(...)` for rendered text, or
-`cfg.apply(...)` (+ `dedup(...)`) for structured `Diagnostic`/`DedupedDiagnostic`
-lists. A missing dash is a `None` (handle by re-running cargo + capture); the
-BUG-1 guard surfaces via `RenderOutput.workspace_dropped_all`. See
-`Library-Integration.md` for the full integrator guide (capture/query flow,
-`cargo check` recommendation, and caveats).
 
 ### Store location & schema
 
@@ -164,6 +144,23 @@ cargo check --message-format=json | errordash --workspace-only --format json
 
 # One error at a time (agent loop)
 cargo check --message-format=json | errordash --first --format compact
+```
+
+## Capture once, then query the SAME dash many times with NO rebuild.
+
+```
+# 1st call: compile once, store the full unfiltered pool to a dash (id on stderr).
+cargo build --message-format=json | errordash
+#   stderr -> stored in repo - dash id D-017  (/target/.errordash/store-017.json)
+
+# 2nd call: re-slice the stored dash by code, no recompile.
+errordash --dash-id D-017 --code E0308,E0277 --format compact
+
+# 3rd call: same dash, a different filter (per file) + a different format.
+errordash --dash-id D-017 --file model.rs --format summary
+
+# 4th call: same dash, workspace-only structured JSON for an agent to parse.
+errordash --dash-id D-017 --workspace-only --level error --format json
 ```
 
 ## For agents
