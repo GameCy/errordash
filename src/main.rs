@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use errordash::{
     BuildDiagnostics, FilterConfig, Format, collect_from_reader, resolve_workspace_root,
-    save, load, store_dir_default, run,
+    save, load, store_dir_default,
 };
 
 #[derive(Parser)]
