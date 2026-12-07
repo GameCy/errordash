@@ -84,6 +84,16 @@ struct Cli {
     #[arg(long)]
     no_store: bool,
 
+    /// Test-reporting mode: read the same stream, collect test records, and print
+    /// the test report (JSON by default).
+    #[arg(long)]
+    tests: bool,
+
+    /// Test-reporting mode: print the human test summary instead of the JSON
+    /// report. Implies --tests.
+    #[arg(long)]
+    tests_summary: bool,
+
     /// Query mode: load a previously stored dash by id instead of reading stdin.
     #[arg(long)]
     dash_id: Option<String>,
@@ -115,6 +125,14 @@ impl From<FormatEnum> for Format {
 
 fn main() {
     let cli = Cli::parse();
+
+    // Test-reporting mode is its own path: read the same stream, collect test
+    // records alongside diagnostics, and print the report. Everything below
+    // (the diagnostic capture/query path) is untouched when this is off.
+    if cli.tests || cli.tests_summary {
+        run_test_mode(&cli);
+        return;
+    }
 
     // Resolve the store dir up front (used by both modes).
     let store_dir = cli
@@ -203,6 +221,32 @@ fn main() {
     let stdout = io::stdout();
     let mut writer = stdout.lock();
     let _ = writer.write_all(out.text.as_bytes());
+    let _ = writer.flush();
+}
+
+/// Test-reporting mode: collect the mixed stream and render the shared report.
+///
+/// Delegates to the library entry point `errordash::run_test_mode`, so the CLI
+/// and a library caller produce byte-identical output for the same input.
+fn run_test_mode(cli: &Cli) {
+    if io::stdin().is_terminal() {
+        print_usage();
+        return;
+    }
+
+    let cfg = build_filter_config(cli, &None);
+    let text = errordash::run_test_mode(
+        io::stdin().lock(),
+        &cfg,
+        cli.limit,
+        cli.first,
+        cli.tests_summary,
+        cli.no_ansi,
+    );
+
+    let stdout = io::stdout();
+    let mut writer = stdout.lock();
+    let _ = writer.write_all(text.as_bytes());
     let _ = writer.flush();
 }
 

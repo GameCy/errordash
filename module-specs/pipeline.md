@@ -45,6 +45,17 @@ single-call capture helper that collects and persists in one step.
 - An empty stream produces no dash and no capture id.
 - `first` on an empty result yields empty output rather than failing.
 
+## Test reporting
+
+A second pipeline is owned here for test-reporting mode:
+**drive the stream → filter/truncate records → assemble report → render**. It is
+exposed as the single public entry `run_test_mode`, which the binary calls, so
+their report output cannot diverge. The diagnostic pipeline above is untouched
+and remains the default; test mode is entered only when the caller explicitly
+selects it. The read loop is shared with the diagnostic path via
+[`stream::drive`](stream.md); the record rules live in
+[testcollector.md](testcollector.md).
+
 ## Child modules
 
 None (the `tests` submodule is test-only).

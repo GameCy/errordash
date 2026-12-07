@@ -47,6 +47,19 @@ retained, everything else is counted, and the counts enable the
 - A recognized but non-error/non-warning diagnostic is neither an error nor
   "skipped noise" for the purposes of the skipped count.
 
+## Test reporting
+
+`collect` keeps the diagnostic behavior above unchanged, but it no longer owns
+the read loop. `collect_from_reader` delegates to the shared router
+[`stream::drive`](stream.md) with no test bucket, and `BuildDiagnostics` exposes
+the per-kind absorb methods (`note_diagnostic`, `note_known_non_diagnostic`,
+`note_skipped`) the router calls. In test-reporting mode the same router drives
+the same bucket **and** a `TestCollector`, so one pass retains the build
+diagnostics and builds the ordered test records. The record/attribution rules
+live in [testcollector.md](testcollector.md), and the routing lives in
+[stream.md](stream.md); `collect` stays thin. Diagnostics gathered in test mode
+are identical to diagnostics gathered without it.
+
 ## Child modules
 
 None (the `tests` submodule is test-only).
@@ -54,3 +67,4 @@ None (the `tests` submodule is test-only).
 ## References
 
 - `/home/mastros/Desktop/arx/errordash/src/collect.rs` (cfg(test) module `tests`)
+- `stream` — [stream.md](stream.md)

@@ -57,6 +57,23 @@ combine with OR. This module also owns path-containment logic used by
 - `match_all` with no substring patterns is a harmless no-op; regex matching is
   not affected by `match_all`.
 
+## Test reporting
+
+When test-reporting mode is active the file/message/match/limit/first semantics
+apply to test records instead of diagnostics. Only two filter types are
+meaningful for a record:
+
+- A **file** filter matches a record's failure source `file`. A record without a
+  `file` (i.e. anything that did not fail) cannot satisfy an active file filter
+  and is dropped.
+- A **message** filter matches the record's `message` together with its `name`
+  (substring OR, or AND under `match_all`; regex OR), mirroring the diagnostic
+  match policy.
+
+Code, level, and workspace filters have no meaning for records and are ignored.
+Order is preserved, and `limit`/`first` truncate after filtering, exactly as for
+diagnostics. See [testcollector.md](testcollector.md).
+
 ## Child modules
 
 None (the `tests` submodule is test-only).

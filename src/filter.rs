@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 
 use regex::Regex;
 use crate::model::Diagnostic;
+use crate::testcollector::TestRecord;
 
 /// A predicate deciding whether a single diagnostic is kept.
 pub type Predicate = Box<dyn Fn(&Diagnostic) -> bool>;
@@ -144,6 +145,63 @@ impl FilterConfig {
         let p = self.predicate();
         diagnostics.into_iter().filter(|d| p(d)).collect()
     }
+
+    /// Does any filter meaningful for test records restrict the output?
+    ///
+    /// Code, level, and workspace filters have no meaning for a record, so only
+    /// a file or message/match/regex filter can restrict a record list.
+    fn restricts_tests(&self) -> bool {
+        !self.files.is_empty() || !self.matches.is_empty() || !self.match_res.is_empty()
+    }
+
+    /// Apply file/message matching to test records, preserving order.
+    ///
+    /// A file filter matches a failure's source `file`; a record without a
+    /// `file` cannot satisfy it and is dropped. Message matching uses the record
+    /// `message` together with its `name`.
+    pub fn apply_tests(&self, records: Vec<TestRecord>) -> Vec<TestRecord> {
+        if !self.restricts_tests() {
+            return records;
+        }
+        let files = &self.files;
+        let matches = &self.matches;
+        let match_all = self.match_all;
+        let match_res = &self.match_res;
+
+        records
+            .into_iter()
+            .filter(|r| {
+                if !files.is_empty() {
+                    match &r.file {
+                        Some(f) if files.iter().any(|p| file_matches(p, f)) => {}
+                        _ => return false,
+                    }
+                }
+                if !matches.is_empty() || !match_res.is_empty() {
+                    let text = test_match_text(r);
+                    let re_ok = match_res.iter().any(|re| re.is_match(&text));
+                    let sub_ok = if match_all {
+                        matches.iter().all(|m| text.contains(m))
+                    } else {
+                        matches.iter().any(|m| text.contains(m))
+                    };
+                    if !(re_ok || sub_ok) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
+    }
+}
+
+/// Text used for test-record message/regex matching: the record name plus its
+/// panic message (if any), so a match can hit either.
+fn test_match_text(r: &TestRecord) -> String {
+    match &r.message {
+        Some(m) => format!("{}\n{}", r.name, m),
+        None => r.name.clone(),
+    }
 }
 
 /// Text used for message/regex matching: the message, plus rendered if present.
@@ -231,6 +289,7 @@ fn normalized_starts_with(path: &Path, prefix: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::model::{Diagnostic, Span};
+    use crate::testcollector::model::{TestTargetKind, TestStatus};
 
     fn diag(level: &str, code: Option<&str>, file: &str, msg: &str) -> Diagnostic {
         Diagnostic {
@@ -401,5 +460,73 @@ mod tests {
         let cfg = FilterConfig::default();
         let ds = vec![diag("error", None, "a.rs", "x")];
         assert_eq!(cfg.apply(ds).len(), 1);
+    }
+
+    fn rec(name: &str, status: TestStatus, file: Option<&str>, msg: Option<&str>) -> TestRecord {
+        let mut r = TestRecord::new(name, "src/lib.rs", TestTargetKind::Unit, status);
+        r.file = file.map(|f| f.to_string());
+        r.message = msg.map(|m| m.to_string());
+        r
+    }
+
+    #[test]
+    fn file_filter_keeps_only_matching_failure() {
+        let records = vec![
+            rec("tests::a", TestStatus::passed(), None, None),
+            rec(
+                "tests::b",
+                TestStatus::failed(),
+                Some("src/lib.rs"),
+                Some("boom"),
+            ),
+            rec(
+                "tests::c",
+                TestStatus::failed(),
+                Some("src/other.rs"),
+                Some("boom"),
+            ),
+        ];
+        let mut cfg = FilterConfig::default();
+        cfg.files = vec!["lib.rs".into()];
+        let kept = cfg.apply_tests(records);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "tests::b");
+    }
+
+    #[test]
+    fn message_filter_matches_name_or_message() {
+        let records = vec![
+            rec("tests::alpha", TestStatus::passed(), None, None),
+            rec(
+                "tests::beta",
+                TestStatus::failed(),
+                Some("src/lib.rs"),
+                Some("assertion failed"),
+            ),
+        ];
+        let mut by_name = FilterConfig::default();
+        by_name.matches = vec!["alpha".into()];
+        assert_eq!(by_name.apply_tests(records.clone()).len(), 1);
+
+        let mut by_msg = FilterConfig::default();
+        by_msg.matches = vec!["assertion".into()];
+        let kept = by_msg.apply_tests(records);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "tests::beta");
+    }
+
+    #[test]
+    fn code_level_and_workspace_filters_do_not_restrict_records() {
+        // Code/level/workspace have no meaning for a test record; only file and
+        // message filters apply.
+        let records = vec![
+            rec("tests::a", TestStatus::passed(), None, None),
+            rec("tests::b", TestStatus::failed(), Some("src/lib.rs"), Some("boom")),
+        ];
+        let mut cfg = FilterConfig::default();
+        cfg.codes = vec!["E0308".into()];
+        cfg.levels = vec!["error".into()];
+        cfg.workspace_root = Some(std::path::PathBuf::from("/nonexistent"));
+        assert_eq!(cfg.apply_tests(records).len(), 2);
     }
 }

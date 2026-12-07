@@ -3,7 +3,6 @@
 use std::io::BufRead;
 
 use crate::model::Diagnostic;
-use crate::parse::{LineClass, classify_line};
 
 /// The collected result of one build stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -40,50 +39,40 @@ impl BuildDiagnostics {
     pub fn is_empty_input(&self) -> bool {
         self.total_lines == 0
     }
+
+    /// Absorb a diagnostic: count it recognized; bucket error/warning by level.
+    pub(crate) fn note_diagnostic(&mut self, d: Diagnostic) {
+        self.recognized_lines += 1;
+        if d.is_error() {
+            self.errors.push(d);
+        } else if d.is_warning() {
+            self.warnings.push(d);
+        }
+        // A recognized diagnostic we don't keep (e.g. a top-level note) is
+        // neither an error nor "skipped noise".
+    }
+
+    /// Absorb a recognized compiler/cargo envelope that carries no diagnostic.
+    pub(crate) fn note_known_non_diagnostic(&mut self) {
+        self.recognized_lines += 1;
+        self.skipped_lines += 1;
+    }
+
+    /// Absorb a line nobody recognized (blank-adjacent text, unknown JSON, ...).
+    pub(crate) fn note_skipped(&mut self) {
+        self.skipped_lines += 1;
+    }
 }
 
 /// Drive an entire stream (e.g. stdin) and collect errors + warnings.
 ///
-/// Blank / unparseable / non-diagnostic lines are skipped and counted; a bad
-/// line never aborts the run. Errors reading the underlying stream are also
-/// treated as end-of-stream (best-effort ingestion).
+/// This is the diagnostics-only mode of the shared [`crate::stream::drive`]
+/// router: the test bucket is absent, so every non-diagnostic line is skipped
+/// exactly as before. Blank / unparseable / non-diagnostic lines are skipped and
+/// counted; a bad line never aborts the run.
 pub fn collect_from_reader<R: BufRead>(reader: R) -> BuildDiagnostics {
     let mut out = BuildDiagnostics::default();
-
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
-
-        // A truly empty line carries no signal; don't count it toward totals.
-        if line.trim().is_empty() {
-            continue;
-        }
-        out.total_lines += 1;
-
-        match classify_line(&line) {
-            LineClass::Diagnostic(d) => {
-                out.recognized_lines += 1;
-                if d.is_error() {
-                    out.errors.push(d);
-                } else if d.is_warning() {
-                    out.warnings.push(d);
-                } else {
-                    // A recognized diagnostic we don't keep (e.g. a top-level
-                    // note); not an error, but also not "skipped noise".
-                }
-            }
-            LineClass::KnownNonDiagnostic => {
-                out.recognized_lines += 1;
-                out.skipped_lines += 1;
-            }
-            LineClass::Unrecognized => {
-                out.skipped_lines += 1;
-            }
-        }
-    }
-
+    crate::stream::drive(reader, &mut out, None);
     out
 }
 

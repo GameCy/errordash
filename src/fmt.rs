@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::collect::BuildDiagnostics;
 use crate::model::{DedupedDiagnostic, Diagnostic};
+use crate::testcollector::{Counts, TestReport};
 
 /// The output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,6 +49,75 @@ pub fn render(
 /// Strip ANSI only from a single string (helper for `rendered` fallback).
 pub fn strip_ansi(s: &str) -> String {
     strip_str(s)
+}
+
+/// Render a test report: the stable JSON object by default, or the human
+/// `--tests-summary` when `human` is set. `no_ansi` strips escape codes.
+pub(crate) fn render_test_report(report: &TestReport, human: bool, no_ansi: bool) -> String {
+    let body = if human {
+        render_tests_summary(report)
+    } else {
+        serde_json::to_string_pretty(&report.to_json()).unwrap_or_default()
+    };
+    if no_ansi {
+        strip_str(&body)
+    } else {
+        body
+    }
+}
+
+/// The human `--tests-summary`: a row per module and per target with their
+/// counts, plus grand totals only when more than one module is listed.
+fn render_tests_summary(report: &TestReport) -> String {
+    let summary = report.summary();
+    let mut out = String::new();
+    out.push_str("errordash tests summary\n");
+
+    out.push_str("\nby module:\n");
+    if summary.by_module.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for (name, counts) in &summary.by_module {
+            out.push_str(&count_row(name, counts));
+        }
+    }
+
+    out.push_str("\nby target:\n");
+    if summary.by_target.is_empty() {
+        out.push_str("  (none)\n");
+    } else {
+        for (name, counts) in &summary.by_target {
+            out.push_str(&count_row(name, counts));
+        }
+    }
+
+    // Grand totals only when there is more than one module.
+    if summary.by_module.len() > 1 {
+        out.push_str(&format!(
+            "\ntotals: passed {}, failed {}, ignored {}, measured {}\n",
+            summary.totals.passed,
+            summary.totals.failed,
+            summary.totals.ignored,
+            summary.totals.measured,
+        ));
+    }
+
+    if !report.incomplete_targets.is_empty() {
+        out.push_str(&format!(
+            "\nincomplete targets: {}\n",
+            report.incomplete_targets.join(", ")
+        ));
+    }
+
+    out
+}
+
+/// One aligned `name  passed P, failed F, ignored I, measured M` summary row.
+fn count_row(name: &str, c: &Counts) -> String {
+    format!(
+        "  {:<24} passed {}, failed {}, ignored {}, measured {}\n",
+        name, c.passed, c.failed, c.ignored, c.measured
+    )
 }
 
 fn compact_one(d: &Diagnostic) -> String {
@@ -348,5 +418,51 @@ mod tests {
         let out = render(&dd, &BuildDiagnostics::default(), Format::Rendered, true);
         assert!(!out.contains('\u{1b}'));
         assert!(out.contains("red"));
+    }
+
+    fn test_report_two_modules() -> TestReport {
+        use crate::testcollector::model::{TestTargetKind, TestRecord, TestStatus};
+        let mut failed = TestRecord::new("tests::b", "src/lib.rs", TestTargetKind::Unit, TestStatus::failed());
+        failed.file = Some("src/lib.rs".into());
+        let records = vec![
+            TestRecord::new("tests::a", "src/lib.rs", TestTargetKind::Unit, TestStatus::passed()),
+            failed,
+            TestRecord::new("it_works", "tests/it_foo.rs", TestTargetKind::Integration, TestStatus::passed()),
+        ];
+        TestReport::from_records(records, vec![])
+    }
+
+    #[test]
+    fn tests_summary_names_modules_and_totals() {
+        let report = test_report_two_modules();
+        let out = render_test_report(&report, true, false);
+        // Both modules are named with their counts.
+        assert!(out.contains("by module:"));
+        assert!(out.contains("tests"));
+        assert!(out.contains("tests/it_foo.rs"));
+        // More than one module -> grand totals printed.
+        assert!(out.contains("totals: passed 2, failed 1, ignored 0, measured 0"));
+    }
+
+    #[test]
+    fn tests_summary_single_module_omits_totals() {
+        let mut report = test_report_two_modules();
+        // Keep only unit records -> a single module. The summary is derived, so
+        // it recomputes from the retained records automatically.
+        report.tests.retain(|r| r.target == "src/lib.rs");
+        let out = render_test_report(&report, true, false);
+        assert!(out.contains("tests"));
+        assert!(!out.contains("\ntotals:"));
+    }
+
+    #[test]
+    fn test_report_json_shape() {
+        let report = test_report_two_modules();
+        let out = render_test_report(&report, false, false);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        assert_eq!(v["tests"].as_array().unwrap().len(), 3);
+        assert_eq!(v["summary"]["totals"]["failed"], 1);
+        assert!(v["incomplete_targets"].as_array().unwrap().is_empty());
+        assert_eq!(v["success"], false);
     }
 }

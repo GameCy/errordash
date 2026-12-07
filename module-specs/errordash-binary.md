@@ -48,6 +48,20 @@ library; the binary only wires input/output and user messaging.
   `--root`.
 - A dash id that cannot be loaded prints an error and produces no stdout.
 
+## Test reporting
+
+Two flags select test-reporting mode:
+
+- `--tests` enables it: read the same stdin stream, discriminate JSON
+  diagnostics from human test-harness text, and write the test report.
+- `--tests-summary` writes the human summary instead of the JSON report and
+  implies `--tests`.
+
+In test mode the binary shares the `pipeline` test-mode entry point with the
+library, so output is identical. Results still go to stdout, hints/warnings to
+stderr, and the exit code stays `0`. Test mode neither reads a dash nor writes
+one. Without either flag the binary behaves exactly as before.
+
 ## Child modules
 
 None.

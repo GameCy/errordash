@@ -85,6 +85,34 @@ Choose with `--format <name>` (default `rendered`):
 | `compact` | One line per diagnostic: `file:line:col LEVEL CODE message`. |
 | `json` | A stable normalized JSON array (one object per diagnostic) with these fields: `level` (string), `message` (string), `code` (string or `null`), `file` (for `cargo` input: an **absolute path resolved against the emitting member crate's `manifest_path` directory** — a member built from `crates/foo` with a relative `file_name` becomes `<root>/crates/foo/<file_name>`; already-absolute paths are kept as-is; for raw `rustc` input: the compiler-emitted path, relative to the build root or absolute as rustc emitted it), `line` (primary span start, integer), `column` (primary span start, integer), `rendered` (compiler `rendered` block or `null`). When `--dedup` is used, each object also has `locations`: an array of `{ "file", "line", "column" }` for every distinct occurrence. This schema is intended to be stable for programmatic consumers. |
 | `summary` | Counts + a **histogram of codes** and **per-file counts** (the "epicenter" of the build). |
+
+## Test reporting (`--tests`)
+
+When tests run, the harness prints human-readable text (`running N tests`,
+`test <name> ... ok`, panic blocks, `test result: …`) onto the same stream as the
+compiler's JSON. `--tests` reads that mixed stream, automatically distinguishes
+the JSON diagnostics from the harness text, and writes one record per executed
+test (plus a summary) instead of a diagnostic report.
+
+```bash
+cargo test --message-format=json 2>&1 | errordash --tests --format json
+cargo test --message-format=json 2>&1 | errordash --tests-summary
+```
+
+- `--tests` enables test-reporting mode (JSON report by default).
+- `--tests-summary` prints the human summary instead (and implies `--tests`).
+- Each record carries `name`, `module`, `target`, `status`
+  (`passed|failed|ignored|measured`), and, for failures, `message` and
+  `file`/`line`/`column`. Ignored tests may carry `ignored_reason`.
+- The report is `{ "tests": [...], "summary": { "by_module", "by_target",
+  "totals" }, "incomplete_targets": [...], "success": bool }`. `success` is false
+  if any test failed or any target started but emitted no final `test result:`
+  line.
+- The file/message/limit/first filters apply to records: `--file` matches a
+  failure's source file, `--match` matches the name/message.
+- Without `--tests`/`--tests-summary`, behavior is exactly as before, and test
+  results are never persisted.
+
 ## Dash store (capture & query)
 
 errordash can persist the diagnostics it collects to a *dash* file and replay

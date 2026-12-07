@@ -49,6 +49,22 @@ text. It never filters or mutates the diagnostic set.
 - Diagnostics absent from the histogram (no code / no span) still appear in the
   counts derived from the results.
 
+## Test reporting
+
+In test-reporting mode, formatting renders a `TestReport` rather than a
+diagnostic list:
+
+- the default is a stable JSON report object with `tests`, `summary`
+  (`by_module`, `by_target`, `totals`), `incomplete_targets`, and a `success`
+  boolean;
+- `--tests-summary` renders a human summary that names each module with its
+  passed/failed/ignored/measured counts and its target counts, and prints grand
+  totals only when more than one module is listed.
+
+`success` is false if and only if some record failed or some target is
+incomplete. `--no-ansi` still strips escape codes. See
+[testcollector.md](testcollector.md).
+
 ## Child modules
 
 None (the `tests` submodule is test-only).

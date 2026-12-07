@@ -10,9 +10,10 @@ use std::path::Path;
 
 use crate::collect::{BuildDiagnostics, collect_from_reader};
 use crate::filter::FilterConfig;
-use crate::fmt::{Format, render};
+use crate::fmt::{Format, render, render_test_report};
 use crate::model::{DedupedDiagnostic, Diagnostic, dedup};
 use crate::store::save;
+use crate::testcollector::{TestCollector, TestRecord, TestReport};
 
 /// Output of [`run`].
 pub struct RenderOutput {
@@ -73,6 +74,67 @@ pub fn run(
         text,
         workspace_dropped_all,
     }
+}
+
+/// Test-mode pipeline: filter records → truncate → assemble report → render.
+///
+/// This is the exact combination the CLI uses in `--tests`/`--tests-summary`
+/// mode, lifted into the library so consumers get identical report output. The
+/// summary is derived from the (filtered, truncated) records; `incomplete_targets`
+/// comes from the full collection (a target's completion is independent of which
+/// records survive filtering).
+pub(crate) fn run_tests(
+    records: Vec<TestRecord>,
+    incomplete_targets: Vec<String>,
+    cfg: &FilterConfig,
+    limit: Option<usize>,
+    first: bool,
+    human: bool,
+    no_ansi: bool,
+) -> String {
+    let filtered = cfg.apply_tests(records);
+
+    let limited: Vec<TestRecord> = if first {
+        filtered.into_iter().take(1).collect()
+    } else if let Some(n) = limit {
+        filtered.into_iter().take(n).collect()
+    } else {
+        filtered
+    };
+
+    let report = TestReport::from_records(limited, incomplete_targets);
+    render_test_report(&report, human, no_ansi)
+}
+
+/// Test-reporting entry point shared by the library and the binary.
+///
+/// Drives the input stream once through [`crate::stream::drive`], so the build
+/// diagnostics are collected alongside the test records (neither is lost), then
+/// applies the test-mode filter/truncate and renders the report. `human` selects
+/// the `--tests-summary` text instead of the JSON report. Returns the text the
+/// caller writes to stdout.
+pub fn run_test_mode<R: BufRead>(
+    reader: R,
+    cfg: &FilterConfig,
+    limit: Option<usize>,
+    first: bool,
+    human: bool,
+    no_ansi: bool,
+) -> String {
+    let mut diagnostics = BuildDiagnostics::default();
+    let mut tests = TestCollector::new();
+    // `drive` finishes the test collector at end-of-stream.
+    crate::stream::drive(reader, &mut diagnostics, Some(&mut tests));
+
+    run_tests(
+        tests.records().to_vec(),
+        tests.incomplete_targets().to_vec(),
+        cfg,
+        limit,
+        first,
+        human,
+        no_ansi,
+    )
 }
 
 /// Collect a JSON diagnostic stream from `reader` and persist the full pool as a
@@ -138,5 +200,116 @@ mod tests {
         assert!(capture(Cursor::new(String::new()), &dir, None).is_none());
         // No dash file written for an empty stream.
         assert!(std::fs::read_dir(&dir).unwrap().count() == 0);
+    }
+
+    const TEST_STREAM: &str = "Running unittests src/lib.rs (bin)\nrunning 2 tests\ntest tests::a ... ok\ntest tests::b ... FAILED\n\nfailures:\n\n---- tests::b stdout ----\nthread 'tests::b' (1) panicked at src/lib.rs:10:5:\nassertion failed\n\nfailures:\n    tests::b\n\ntest result: FAILED. 1 passed; 1 failed;\n";
+
+    /// Drive a test stream the way the router does, returning the collected
+    /// records and incomplete targets.
+    fn collect(stream: &str) -> (Vec<TestRecord>, Vec<String>) {
+        let mut diagnostics = BuildDiagnostics::default();
+        let mut tests = TestCollector::new();
+        crate::stream::drive(Cursor::new(stream), &mut diagnostics, Some(&mut tests));
+        (tests.records().to_vec(), tests.incomplete_targets().to_vec())
+    }
+
+    #[test]
+    fn run_tests_json_report_is_stable() {
+        let (records, incomplete) = collect(TEST_STREAM);
+        let out = run_tests(
+            records,
+            incomplete,
+            &FilterConfig::default(),
+            None,
+            false,
+            false,
+            false,
+        );
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        assert_eq!(v["success"], false);
+        assert_eq!(v["tests"].as_array().unwrap().len(), 2);
+        assert_eq!(v["tests"][1]["status"], "failed");
+        assert_eq!(v["summary"]["totals"]["failed"], 1);
+    }
+
+    #[test]
+    fn run_tests_file_filter_and_first() {
+        let (records, _) = collect(TEST_STREAM);
+        let mut cfg = FilterConfig::default();
+        cfg.files = vec!["src/lib.rs".into()];
+        let out = run_tests(
+            records.clone(),
+            vec![],
+            &cfg,
+            None,
+            false,
+            false,
+            false,
+        );
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        // Only the failure carries a file; the passing record is dropped.
+        assert_eq!(v["tests"].as_array().unwrap().len(), 1);
+
+        let first = run_tests(records, vec![], &FilterConfig::default(), None, true, false, false);
+        let v: serde_json::Value = serde_json::from_str(&first).expect("valid json");
+        assert_eq!(v["tests"].as_array().unwrap().len(), 1);
+        assert_eq!(v["tests"][0]["name"], "tests::a");
+    }
+
+    #[test]
+    fn run_test_mode_matches_run_tests() {
+        // The binary entry point and the explicit pipeline produce identical
+        // output for the same input.
+        let (records, incomplete) = collect(TEST_STREAM);
+        let direct = run_tests(
+            records,
+            incomplete,
+            &FilterConfig::default(),
+            None,
+            false,
+            false,
+            false,
+        );
+        let via_entry = run_test_mode(
+            Cursor::new(TEST_STREAM),
+            &FilterConfig::default(),
+            None,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(direct, via_entry);
+    }
+
+    #[test]
+    fn run_tests_limit_truncates_after_filtering() {
+        let (records, _) = collect(TEST_STREAM);
+        let out = run_tests(
+            records,
+            vec![],
+            &FilterConfig::default(),
+            Some(1),
+            false,
+            false,
+            false,
+        );
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        assert_eq!(v["tests"].as_array().unwrap().len(), 1);
+        assert_eq!(v["tests"][0]["name"], "tests::a");
+    }
+
+    #[test]
+    fn run_test_mode_human_summary_lists_modules() {
+        let out = run_test_mode(
+            Cursor::new(TEST_STREAM),
+            &FilterConfig::default(),
+            None,
+            false,
+            true,
+            false,
+        );
+        assert!(out.contains("errordash tests summary"));
+        assert!(out.contains("by module:"));
+        assert!(out.contains("tests"));
     }
 }

@@ -53,6 +53,17 @@ it cannot make sense of becomes an "unrecognized" outcome rather than an error.
   filtering concern, not a parsing one).
 - A diagnostic with an unfamiliar level still parses and normalizes.
 
+## Test reporting
+
+`parse` stays diagnostic-only. In test-reporting mode the JSON/text
+discrimination is automatic and one-directional: the [`stream`](stream.md) router
+first offers a line to this module's `classify_line`; a recognized compiler/cargo
+envelope (diagnostic or known-non-diagnostic) is build output, and a line that
+`classify_line` calls unrecognized is then offered to `testcollector`'s
+human-harness classifier. A line that parses as neither an envelope nor a known
+harness shape is skipped, never fatal. The harness shapes are owned by
+[testcollector.md](testcollector.md).
+
 ## Child modules
 
 None (the `tests` submodule is test-only).

@@ -11,6 +11,10 @@
 //!
 //! Both normalize into a single [`Diagnostic`] so downstream code is
 //! producer-agnostic. See the crate ReadMe for usage.
+//!
+//! In test-reporting mode ([`run_test_mode`]) the same stream is also scanned
+//! for the human test-harness text emitted alongside the compiler JSON; both
+//! are collected in one pass by [`stream::drive`].
 
 pub mod collect;
 pub mod filter;
@@ -19,10 +23,12 @@ pub mod model;
 pub mod parse;
 pub mod store;
 pub mod pipeline;
+pub(crate) mod stream;
+pub(crate) mod testcollector;
 pub use collect::{BuildDiagnostics, collect_from_reader};
 pub use filter::FilterConfig;
 pub use fmt::{Format, render};
 pub use model::{DedupedDiagnostic, Diagnostic, Span, dedup};
 pub use parse::{LineClass, classify_line, parse_line};
 pub use store::{DashStore, DashStats, resolve_workspace_root, store_dir_default, save, save_as, load, id_to_filename, next_id};
-pub use pipeline::{RenderOutput, run, capture};
+pub use pipeline::{RenderOutput, run, run_test_mode, capture};

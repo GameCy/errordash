@@ -49,6 +49,16 @@ arrived as a raw `rustc` object or wrapped in a cargo envelope.
 - Deduplicated output order is **not guaranteed** (the grouping structure does
   not preserve input order); callers must not rely on order across a dedup pass.
 
+## Test reporting
+
+The test-reporting model (a test record, its status, the target it ran under,
+and the assembled report) lives in `testcollector`, not here, so this module stays
+focused on build diagnostics. The two models are the two currencies the tool
+carries: a normalized `Diagnostic` for build output and a `TestRecord` for test
+execution. They share one convention — the status/level is a raw string, never a
+closed enum, so an unknown value still parses. See
+[testcollector.md](testcollector.md).
+
 ## Child modules
 
 None (the `tests` submodule is test-only).
