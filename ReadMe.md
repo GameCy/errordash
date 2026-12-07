@@ -99,6 +99,31 @@ cargo test --message-format=json 2>&1 | errordash --tests --format json
 cargo test --message-format=json 2>&1 | errordash --tests-summary
 ```
 
+### `2>&1` is needed for target attribution
+
+Cargo splits the two outputs across streams:
+
+| Line | Stream |
+|---|---|
+| `test <name> ... ok\|FAILED\|ignored`, `running N tests`, `test result: …` | stdout |
+| `Running unittests src/lib.rs (…)` / `Running tests/…` / `Doc-tests …` target banner | stderr |
+| JSON build messages | stdout |
+
+So:
+
+- **Without `2>&1`** (`cargo test --message-format=json | errordash --tests-summary`),
+  the per-test lines still arrive and **per-module counts are correct** (because
+  `module` is derived from the test name), but the target banner never reaches
+  errordash: `by target` is `unknown`, and a target that crashed without a
+  `test result:` line cannot be reported as incomplete.
+- **With `2>&1`**, the banner is included, so errordash reports real targets
+  (`by target: src/lib.rs`) and can list `incomplete targets:`.
+
+Use `2>&1` whenever you want target-level rows or incomplete-target detection;
+stdout-only (`... | errordash --tests-summary`) is enough if you only need
+per-module counts. Merging stderr also brings cargo's `Compiling`/`Finished`
+progress into the stream; errordash skips those lines.
+
 - `--tests` enables test-reporting mode (JSON report by default).
 - `--tests-summary` prints the human summary instead (and implies `--tests`).
 - Each record carries `name`, `module`, `target`, `status`
@@ -172,6 +197,12 @@ cargo check --message-format=json | errordash --workspace-only --format json
 
 # One error at a time (agent loop)
 cargo check --message-format=json | errordash --first --format compact
+
+# Per-module test summary (2>&1 so the target banner on stderr is included)
+cargo test --message-format=json 2>&1 | errordash --tests-summary
+
+# Machine-readable test report (records + summary + incomplete targets)
+cargo test --message-format=json 2>&1 | errordash --tests --format json
 ```
 
 ## Capture once, then query the SAME dash many times with NO rebuild.
