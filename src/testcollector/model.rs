@@ -4,6 +4,8 @@
 
 use serde_json::{Value, json};
 
+use crate::model::{FilterTarget, Located, Searchable, SourcePath, Span};
+
 /// The result of running one test, stored as a raw string so an unrecognized
 /// value still parses (mirrors how a diagnostic `level` is stored).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -78,13 +80,12 @@ pub fn derive_module(name: &str, target: &str, kind: TestTargetKind) -> String {
 pub struct TestRecord {
     pub name: String,
     pub module: String,
-    pub target: String,
+    pub target: SourcePath,
     pub status: TestStatus,
     pub ignored_reason: Option<String>,
     pub message: Option<String>,
-    pub file: Option<String>,
-    pub line: Option<u32>,
-    pub column: Option<u32>,
+    /// The failure's source location (start only), if the harness reported one.
+    pub location: Option<Span>,
     _sealed: (),
 }
 
@@ -102,32 +103,55 @@ impl TestRecord {
         TestRecord {
             name,
             module,
-            target: target.to_string(),
+            target: SourcePath::new(target),
             status,
             ignored_reason: None,
             message: None,
-            file: None,
-            line: None,
-            column: None,
+            location: None,
             _sealed: (),
         }
     }
 
     /// The stable JSON object for one record; absent values are `null`.
     pub fn to_json(&self) -> Value {
+        let (file, line, column) = match &self.location {
+            Some(s) => (
+                json!(s.file_name.as_str()),
+                json!(s.line_start),
+                json!(s.column_start),
+            ),
+            None => (json!(null), json!(null), json!(null)),
+        };
         json!({
             "name": self.name,
             "module": self.module,
-            "target": self.target,
+            "target": self.target.as_str(),
             "status": self.status.as_str(),
             "ignored_reason": self.ignored_reason,
             "message": self.message,
-            "file": self.file,
-            "line": self.line,
-            "column": self.column,
+            "file": file,
+            "line": line,
+            "column": column,
         })
     }
 }
+
+impl Located for TestRecord {
+    fn location(&self) -> Option<&Span> {
+        self.location.as_ref()
+    }
+}
+
+impl Searchable for TestRecord {
+    fn search_text(&self) -> String {
+        match &self.message {
+            Some(m) => format!("{}\n{}", self.name, m),
+            None => self.name.clone(),
+        }
+    }
+}
+
+impl FilterTarget for TestRecord {}
 
 /// Passed/failed/ignored/measured counts for one bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -178,7 +202,7 @@ impl TestSummary {
         for r in records {
             summary.totals.add(&r.status);
             add_named(&mut summary.by_module, &r.module, &r.status);
-            add_named(&mut summary.by_target, &r.target, &r.status);
+            add_named(&mut summary.by_target, r.target.as_str(), &r.status);
         }
         summary
     }
@@ -306,9 +330,7 @@ mod tests {
     #[test]
     fn report_json_fields() {
         let mut r = rec("tests::b", "src/lib.rs", TestTargetKind::Unit, TestStatus::failed());
-        r.file = Some("src/lib.rs".into());
-        r.line = Some(10);
-        r.column = Some(5);
+        r.location = Some(Span::point("src/lib.rs", 10, 5));
         let report = TestReport::from_records(vec![r], vec!["tests/it.rs".into()]);
         let v = report.to_json();
         assert_eq!(v["tests"][0]["name"], "tests::b");

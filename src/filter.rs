@@ -10,11 +10,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use regex::Regex;
-use crate::model::Diagnostic;
+use crate::model::FilterTarget;
 use crate::testcollector::TestRecord;
-
-/// A predicate deciding whether a single diagnostic is kept.
-pub type Predicate = Box<dyn Fn(&Diagnostic) -> bool>;
 
 /// Which diagnostic levels to keep. Errors are kept by default and warnings are
 /// opt-in, so the default output is the errors ("noise reduction by default").
@@ -136,8 +133,11 @@ impl FilterConfig {
             && self.levels.warnings
     }
 
-    /// Build the combined predicate. Different types AND; values within a type OR.
-    pub fn predicate(&self) -> Predicate {
+    /// Apply this filter to any [`FilterTarget`] list (diagnostics or test
+    /// records), preserving order. Different filter types AND; values within a
+    /// type OR. The level selection applies only to leveled items; `code`/`level`
+    /// have no meaning for test records and are skipped for them.
+    pub fn apply<T: FilterTarget>(&self, items: Vec<T>) -> Vec<T> {
         let codes = self.codes.clone();
         let exclude_codes = self.exclude_codes.clone();
         let files = self.files.clone();
@@ -147,108 +147,52 @@ impl FilterConfig {
         let levels = self.levels;
         let root = self.workspace_root.clone();
 
-        Box::new(move |d: &Diagnostic| -> bool {
-            // --exclude-code (OR within type; a hit excludes)
-            if !exclude_codes.is_empty() {
-                if let Some(code) = &d.code {
-                    if exclude_codes.iter().any(|c| code == c) {
+        items
+            .into_iter()
+            .filter(|item| {
+                // Diagnostics-only filters: code/exclude, level, workspace.
+                // Records (is_diagnostic == false) ignore them.
+                if item.is_diagnostic() {
+                    if !exclude_codes.is_empty() {
+                        if let Some(code) = item.code() {
+                            if exclude_codes.iter().any(|c| c == code) {
+                                return false;
+                            }
+                        }
+                    }
+                    if !codes.is_empty() {
+                        match item.code() {
+                            Some(code) if codes.iter().any(|c| c == code) => {}
+                            _ => return false,
+                        }
+                    }
+                    if let Some(level) = item.level() {
+                        if !levels.keeps(level) {
+                            return false;
+                        }
+                    }
+                    if let Some(root) = &root {
+                        match item.location() {
+                            Some(s) if s.file_name.in_root(root) => {}
+                            _ => return false,
+                        }
+                    }
+                }
+
+                // --file (glob OR substring, OR within type) applies to both.
+                if !files.is_empty() {
+                    let keep = match item.location() {
+                        Some(s) => files.iter().any(|f| s.file_name.matches(f)),
+                        None => false,
+                    };
+                    if !keep {
                         return false;
                     }
                 }
-            }
 
-            // --code (OR within type)
-            if !codes.is_empty() {
-                match &d.code {
-                    Some(code) if codes.iter().any(|c| c == code) => {}
-                    _ => return false,
-                }
-            }
-
-            // --file (glob OR substring, OR within type)
-            if !files.is_empty() {
-                let keep = match &d.primary_span {
-                    Some(s) => files.iter().any(|f| file_matches(f, &s.file_name)),
-                    None => false,
-                };
-                if !keep {
-                    return false;
-                }
-            }
-
-            // level selection: errors by default, warnings opt-in
-            if !levels.keeps(&d.level) {
-                return false;
-            }
-
-            // --workspace-only
-            if let Some(root) = &root {
-                match &d.primary_span {
-                    Some(s) if path_in_root(&s.file_name, root) => {}
-                    _ => return false,
-                }
-            }
-
-            // --match / --match-all / --match-re (on message; fall back to rendered)
-            if !matches.is_empty() || !match_res.is_empty() {
-                let text = match_text(d);
-                let re_ok = match_res.iter().any(|re| re.is_match(&text));
-                let sub_ok = if match_all {
-                    // AND: every substring must be present
-                    matches.iter().all(|m| text.contains(m))
-                } else {
-                    // OR: any substring present
-                    matches.iter().any(|m| text.contains(m))
-                };
-                if !(re_ok || sub_ok) {
-                    return false;
-                }
-            }
-
-            true
-        })
-    }
-
-    /// Apply this filter to a list of diagnostics, preserving order. The level
-    /// selection always applies, even when no other filter is set.
-    pub fn apply(&self, diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
-        let p = self.predicate();
-        diagnostics.into_iter().filter(|d| p(d)).collect()
-    }
-
-    /// Does any filter meaningful for test records restrict the output?
-    ///
-    /// Code, level-selection, and workspace filters have no meaning for a record,
-    /// so only a file or message/match/regex filter can restrict a record list.
-    fn restricts_tests(&self) -> bool {
-        !self.files.is_empty() || !self.matches.is_empty() || !self.match_res.is_empty()
-    }
-
-    /// Apply file/message matching to test records, preserving order.
-    ///
-    /// A file filter matches a failure's source `file`; a record without a
-    /// `file` cannot satisfy it and is dropped. Message matching uses the record
-    /// `message` together with its `name`.
-    pub fn apply_tests(&self, records: Vec<TestRecord>) -> Vec<TestRecord> {
-        if !self.restricts_tests() {
-            return records;
-        }
-        let files = &self.files;
-        let matches = &self.matches;
-        let match_all = self.match_all;
-        let match_res = &self.match_res;
-
-        records
-            .into_iter()
-            .filter(|r| {
-                if !files.is_empty() {
-                    match &r.file {
-                        Some(f) if files.iter().any(|p| file_matches(p, f)) => {}
-                        _ => return false,
-                    }
-                }
+                // --match / --match-all / --match-re applies to both.
                 if !matches.is_empty() || !match_res.is_empty() {
-                    let text = test_match_text(r);
+                    let text = item.search_text();
                     let re_ok = match_res.iter().any(|re| re.is_match(&text));
                     let sub_ok = if match_all {
                         matches.iter().all(|m| text.contains(m))
@@ -259,26 +203,15 @@ impl FilterConfig {
                         return false;
                     }
                 }
+
                 true
             })
             .collect()
     }
-}
 
-/// Text used for test-record message/regex matching: the record name plus its
-/// panic message (if any), so a match can hit either.
-fn test_match_text(r: &TestRecord) -> String {
-    match &r.message {
-        Some(m) => format!("{}\n{}", r.name, m),
-        None => r.name.clone(),
-    }
-}
-
-/// Text used for message/regex matching: the message, plus rendered if present.
-fn match_text(d: &Diagnostic) -> String {
-    match &d.rendered {
-        Some(r) => format!("{}\n{}", d.message, r),
-        None => d.message.clone(),
+    /// Filter a test-record list (library helper). Equivalent to [`apply`].
+    pub fn apply_tests(&self, records: Vec<TestRecord>) -> Vec<TestRecord> {
+        self.apply(records)
     }
 }
 
@@ -366,13 +299,7 @@ mod tests {
             level: level.to_string(),
             message: msg.to_string(),
             code: code.map(|c| c.to_string()),
-            primary_span: Some(Span {
-                file_name: file.to_string(),
-                line_start: 1,
-                line_end: 1,
-                column_start: 1,
-                column_end: 2,
-            }),
+            primary_span: Some(Span::new(file, 1, 1, 1, 2)),
             rendered: None,
         }
     }
@@ -559,7 +486,7 @@ mod tests {
 
     fn rec(name: &str, status: TestStatus, file: Option<&str>, msg: Option<&str>) -> TestRecord {
         let mut r = TestRecord::new(name, "src/lib.rs", TestTargetKind::Unit, status);
-        r.file = file.map(|f| f.to_string());
+        r.location = file.map(|f| Span::point(f, 1, 1));
         r.message = msg.map(|m| m.to_string());
         r
     }

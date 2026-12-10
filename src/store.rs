@@ -282,13 +282,7 @@ mod tests {
             level: level.to_string(),
             message: "m".to_string(),
             code: code.map(|c| c.to_string()),
-            primary_span: Some(Span {
-                file_name: file.to_string(),
-                line_start: 1,
-                line_end: 1,
-                column_start: 1,
-                column_end: 2,
-            }),
+            primary_span: Some(Span::new(file, 1, 1, 1, 2)),
             rendered: Some("boom".to_string()),
         }
     }
@@ -316,7 +310,7 @@ mod tests {
         assert_eq!(dash.stats.total, 2);
         // Full field equality after round-trip.
         assert_eq!(dash.diagnostics[0].code.as_deref(), Some("E0308"));
-        assert_eq!(dash.diagnostics[0].primary_span.as_ref().unwrap().file_name, "src/a.rs");
+        assert_eq!(dash.diagnostics[0].primary_span.as_ref().unwrap().file_name.as_str(), "src/a.rs");
         assert_eq!(dash.diagnostics[0].rendered.as_deref(), Some("boom"));
     }
 
@@ -341,7 +335,7 @@ mod tests {
         // Full field equality after round-trip.
         assert_eq!(dash.diagnostics[0].code.as_deref(), Some("E0308"));
         assert_eq!(
-            dash.diagnostics[0].primary_span.as_ref().unwrap().file_name,
+            dash.diagnostics[0].primary_span.as_ref().unwrap().file_name.as_str(),
             "src/a.rs"
         );
         assert_eq!(dash.diagnostics[0].rendered.as_deref(), Some("boom"));

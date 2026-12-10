@@ -163,34 +163,16 @@ alongside the compiler JSON. There is no separate test mode and no `--tests`
 flag.
 
 ```bash
-cargo test --message-format=json 2>&1 | errordash              # diagnostics + tests totals
-cargo test --message-format=json 2>&1 | errordash --by-module   # + per-module analytics
-cargo test --message-format=json 2>&1 | errordash --json-out    # JSON for both
+cargo test --message-format=json | errordash              # diagnostics + tests totals
+cargo test --message-format=json | errordash --by-module   # + per-module analytics
+cargo test --message-format=json | errordash --json-out    # JSON for both
 ```
 
-### `2>&1` is needed for target attribution
+### Test targets
 
-Cargo splits the two outputs across streams:
-
-| Line | Stream |
-|---|---|
-| `test <name> ... ok\|FAILED\|ignored`, `running N tests`, `test result: …` | stdout |
-| `Running unittests src/lib.rs (…)` / `Running tests/…` / `Doc-tests …` target banner | stderr |
-| JSON build messages | stdout |
-
-So:
-
-- **Without `2>&1`** (`cargo test --message-format=json | errordash`), the
-  per-test lines still arrive and **per-module counts are correct** (because
-  `module` is derived from the test name), but the target banner never reaches
-  errordash: `by target` is `unknown`, and a target that crashed without a
-  `test result:` line cannot be reported as incomplete.
-- **With `2>&1`**, the banner is included, so errordash reports real targets
-  (`by target: src/lib.rs`) and can list `incomplete targets:`.
-
-Use `2>&1` whenever you want target-level rows or incomplete-target detection.
-Merging stderr also brings cargo's `Compiling`/`Finished` progress into the
-stream; errordash skips those lines.
+Per-target rows (`--by-module`) need the test target of each run. Use
+`--message-format=json` (recommended), or add `2>&1`. With neither, test results
+still parse, but `by target` is `unknown`.
 
 - Each record carries `name`, `module`, `target`, `status`
   (`passed|failed|ignored|measured`); failures also carry `message` and
@@ -201,6 +183,7 @@ stream; errordash skips those lines.
   `--first` affect the diagnostics output only; the tests block always reports
   the full parsed run.
 - Test results are never persisted.
+
 ## Dash store (capture & query)
 
 errordash can persist the diagnostics it collects to a *dash* file and replay
@@ -257,14 +240,14 @@ cargo check --message-format=json | errordash --match "aggregator::" --dedup
 # Machine-readable, only inside the current workspace
 cargo check --message-format=json | errordash --workspace-only --json-out
 
-# Test run: diagnostics + tests totals (2>&1 for target attribution)
-cargo test --message-format=json 2>&1 | errordash
+# Test run: diagnostics + tests totals
+cargo test --message-format=json | errordash
 
 # Test run with per-module analytics
-cargo test --message-format=json 2>&1 | errordash --by-module
+cargo test --message-format=json | errordash --by-module
 
 # Machine-readable diagnostics + tests
-cargo test --message-format=json 2>&1 | errordash --json-out
+cargo test --message-format=json | errordash --json-out
 
 # One error at a time (agent loop)
 cargo check --message-format=json | errordash --first --format compact

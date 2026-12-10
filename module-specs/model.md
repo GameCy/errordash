@@ -14,6 +14,9 @@ arrived as a raw `rustc` object or wrapped in a cargo envelope.
   code, the primary span, and the rendered block.
 - Provide the tolerant deserialization structs for both envelope shapes
   (`CargoEnvelope` wrapping a `RawDiagnostic`, and a top-level `RawDiagnostic`).
+- Own the **common model** shared across the crate: `SourcePath` (a file path),
+  the `Span` location, and the `Located` / `Searchable` / `FilterTarget`
+  capability traits.
 - Normalize a raw diagnostic into the producer-agnostic `Diagnostic`.
 - Model deduplication: the identity that makes two diagnostics "the same error"
   and the `DedupedDiagnostic` value that carries every distinct location.
@@ -71,6 +74,10 @@ arrived as a raw `rustc` object or wrapped in a cargo envelope.
   separate currencies; the test model lives in `testcollector`, and both use a raw
   string for status/level (never a closed enum). See
   [testcollector.md](testcollector.md).
+- The **common model** is shared, not duplicated: `Span.file_name` and
+  `TestRecord.target` are `SourcePath`; `Span` is the one location type (test
+  failures use a point span); and `Located` / `Searchable` / `FilterTarget` let
+  one filter predicate serve both currencies.
 
 ## Behavioral edge cases
 

@@ -102,7 +102,7 @@ impl Grouped {
             }
             match &e.span {
                 Some(s) => {
-                    let file = s.file_name.clone();
+                    let file = s.file_name.as_str().to_string();
                     match index.get(&file) {
                         Some(&i) => files[i].diagnostics.push(e),
                         None => {
@@ -269,13 +269,13 @@ fn entry_to_diagnostic(file: Option<&str>, value: &Value) -> Option<Diagnostic> 
             if parts.len() != 4 {
                 return None;
             }
-            Some(Span {
-                file_name: file?.to_string(),
-                line_start: parts[0].as_u64()? as u32,
-                column_start: parts[1].as_u64()? as u32,
-                line_end: parts[2].as_u64()? as u32,
-                column_end: parts[3].as_u64()? as u32,
-            })
+            Some(Span::new(
+                file?,
+                parts[0].as_u64()? as u32,
+                parts[1].as_u64()? as u32,
+                parts[2].as_u64()? as u32,
+                parts[3].as_u64()? as u32,
+            ))
         }
     };
 

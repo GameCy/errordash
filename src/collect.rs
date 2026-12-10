@@ -3,7 +3,7 @@
 use std::io::BufRead;
 
 use crate::model::Diagnostic;
-use crate::testcollector::TestCollector;
+use crate::testcollector::{TestCollector, TestReport};
 
 /// The collected result of one build stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -41,22 +41,14 @@ impl BuildDiagnostics {
         self.total_lines == 0
     }
 
-    /// Build totals from an already-collected pool (e.g. a loaded dash), so the
-    /// `summary` format can report the whole pool's counts and histograms.
-    /// The pool is expected to contain diagnostics only; non-error,
-    /// non-warning levels are ignored.
-    pub fn from_pool(pool: &[Diagnostic]) -> Self {
-        let mut out = BuildDiagnostics::default();
-        for d in pool {
-            if d.is_error() {
-                out.errors.push(d.clone());
-            } else if d.is_warning() {
-                out.warnings.push(d.clone());
-            }
+    /// Totals for a report header (errors/warnings + skipped), without retaining
+    /// the diagnostics.
+    pub fn totals(&self) -> DiagnosticTotals {
+        DiagnosticTotals {
+            errors: self.errors.len(),
+            warnings: self.warnings.len(),
+            skipped_lines: self.skipped_lines,
         }
-        out.total_lines = pool.len();
-        out.recognized_lines = pool.len();
-        out
     }
 
     /// Absorb a diagnostic: count it recognized; bucket error/warning by level.
@@ -83,6 +75,30 @@ impl BuildDiagnostics {
     }
 }
 
+/// Diagnostics counts for a report header, computed without retaining the
+/// diagnostics (shared by the status line and any header).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiagnosticTotals {
+    pub errors: usize,
+    pub warnings: usize,
+    pub skipped_lines: usize,
+}
+
+impl DiagnosticTotals {
+    /// Count an already-collected pool (e.g. a loaded dash).
+    pub fn from_pool(pool: &[Diagnostic]) -> Self {
+        let mut t = DiagnosticTotals::default();
+        for d in pool {
+            if d.is_error() {
+                t.errors += 1;
+            } else if d.is_warning() {
+                t.warnings += 1;
+            }
+        }
+        t
+    }
+}
+
 /// Drive an entire stream (e.g. stdin) and collect errors + warnings.
 ///
 /// This is the diagnostics-only mode of the shared [`crate::stream::drive`]
@@ -95,22 +111,26 @@ pub fn collect_from_reader<R: BufRead>(reader: R) -> BuildDiagnostics {
     out
 }
 
-/// One pass over a stream, yielding both the build diagnostics and the test
-/// records parsed from the same input.
-pub struct CollectedRun {
+/// One pass over a stream: the shared result of collecting diagnostics and test
+/// records together.
+pub struct RunReport {
     pub diagnostics: BuildDiagnostics,
-    pub tests: TestCollector,
+    pub tests: TestReport,
 }
 
 /// Drive a stream once, collecting build diagnostics **and** test-harness
-/// records. This is the capture-mode entry: it always parses test text so the
-/// `summary` format can print both summaries, while the diagnostic result is
-/// identical to the diagnostics-only path (test lines are consumed, not skipped).
-pub fn collect_run_from_reader<R: BufRead>(reader: R) -> CollectedRun {
+/// records. This is the capture-mode entry: it always parses test text, while
+/// the diagnostic result is identical to the diagnostics-only path (test lines
+/// are consumed, not skipped).
+pub fn collect_run_from_reader<R: BufRead>(reader: R) -> RunReport {
     let mut diagnostics = BuildDiagnostics::default();
     let mut tests = TestCollector::new();
     crate::stream::drive(reader, &mut diagnostics, Some(&mut tests));
-    CollectedRun { diagnostics, tests }
+    let tests = TestReport::from_records(
+        tests.records().to_vec(),
+        tests.incomplete_targets().to_vec(),
+    );
+    RunReport { diagnostics, tests }
 }
 
 #[cfg(test)]

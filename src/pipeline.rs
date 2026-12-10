@@ -8,7 +8,7 @@
 use std::io::BufRead;
 use std::path::Path;
 
-use crate::collect::collect_from_reader;
+use crate::collect::{collect_run_from_reader, RunReport};
 use crate::filter::FilterConfig;
 use crate::fmt::{Format, render};
 use crate::model::{DedupedDiagnostic, Diagnostic, dedup};
@@ -88,17 +88,17 @@ pub fn capture(
     reader: impl BufRead,
     store_dir: &Path,
     root: Option<&Path>,
-) -> Option<(String, Vec<Diagnostic>)> {
-    let result = collect_from_reader(reader);
+) -> Option<(String, RunReport)> {
+    let report = collect_run_from_reader(reader);
     let mut all: Vec<Diagnostic> = Vec::new();
-    all.extend(result.errors);
-    all.extend(result.warnings);
+    all.extend(report.diagnostics.errors.iter().cloned());
+    all.extend(report.diagnostics.warnings.iter().cloned());
     if all.is_empty() {
         // Don't persist useless empty dashes.
         return None;
     }
     let id = save(store_dir, &all, root)?;
-    Some((id, all))
+    Some((id, report))
 }
 
 #[cfg(test)]
@@ -121,13 +121,13 @@ mod tests {
     fn capture_stores_and_returns_id_and_pool() {
         let dir = temp_capture_dir("id");
         let stream = format!("{SINGLE_ERROR}\n{FINISHED}\n");
-        let (id, pool) = capture(Cursor::new(stream), &dir, None).expect("capture");
+        let (id, report) = capture(Cursor::new(stream), &dir, None).expect("capture");
         assert!(id.starts_with("D-"));
-        assert_eq!(pool.len(), 1);
-        assert_eq!(pool[0].code.as_deref(), Some("E0308"));
+        assert_eq!(report.diagnostics.errors.len(), 1);
+        assert_eq!(report.diagnostics.errors[0].code.as_deref(), Some("E0308"));
         // The dash was actually written and round-trips to the same pool.
         let dash = load(&dir, &id).expect("load");
-        assert_eq!(dash.diagnostics, pool);
+        assert_eq!(dash.diagnostics, report.diagnostics.errors);
     }
 
     #[test]

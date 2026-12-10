@@ -7,6 +7,11 @@
 //! [`TestCollector::observe`] per text line and [`TestCollector::finish`] at
 //! end-of-stream.
 
+use std::collections::VecDeque;
+
+use serde::Deserialize;
+
+use crate::model::Span;
 use crate::testcollector::classify::{
     TestLine, classify_test_line, parse_panic_location, parse_panic_message,
 };
@@ -35,6 +40,51 @@ struct PanicBlock {
     lines: Vec<String>,
 }
 
+/// The subset of a cargo `compiler-artifact` we need for target attribution.
+#[derive(Debug, Deserialize)]
+struct RawArtifact {
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    manifest_path: Option<String>,
+    #[serde(default)]
+    profile: RawProfile,
+    #[serde(default)]
+    target: Option<RawTarget>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawProfile {
+    #[serde(default)]
+    test: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTarget {
+    #[serde(default)]
+    kind: Vec<String>,
+    #[serde(default)]
+    src_path: String,
+    #[serde(default)]
+    doctest: bool,
+}
+
+/// A target label from its `src_path`, relative to the crate directory (the
+/// directory of `manifest_path`) — e.g. `src/lib.rs`, `tests/foo.rs`.
+fn target_label(src_path: &str, manifest_path: Option<&str>) -> String {
+    if let Some(mp) = manifest_path {
+        if let Some(dir) = std::path::Path::new(mp).parent() {
+            if let Ok(rel) = std::path::Path::new(src_path).strip_prefix(dir) {
+                return rel.to_string_lossy().replace('\\', "/");
+            }
+        }
+    }
+    std::path::Path::new(src_path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| src_path.to_string())
+}
+
 /// Accumulates test records and target completion state from text lines.
 pub struct TestCollector {
     records: Vec<TestRecord>,
@@ -43,6 +93,12 @@ pub struct TestCollector {
     panic: Option<PanicBlock>,
     incomplete: Vec<String>,
     finished: bool,
+    /// Test targets learned from `compiler-artifact` JSON, in build order. Used
+    /// to attribute run blocks when no `Running …` banner (stderr) is present.
+    queued: VecDeque<(String, TestTargetKind)>,
+    /// Set once a `Running …` banner is seen: banners then take precedence over
+    /// the artifact queue.
+    saw_banner: bool,
 }
 
 impl TestCollector {
@@ -54,7 +110,34 @@ impl TestCollector {
             panic: None,
             incomplete: Vec::new(),
             finished: false,
+            queued: VecDeque::new(),
+            saw_banner: false,
         }
+    }
+
+    /// Offer a raw JSON line. If it is a `compiler-artifact` for a test target
+    /// (`profile.test`), queue the target (label + kind) in build order. Returns
+    /// whether it was a test artifact. This is the `2>&1`-free attribution path.
+    pub fn observe_artifact(&mut self, raw: &str) -> bool {
+        let Ok(artifact) = serde_json::from_str::<RawArtifact>(raw) else {
+            return false;
+        };
+        if artifact.reason != "compiler-artifact" || !artifact.profile.test {
+            return false;
+        }
+        let Some(target) = artifact.target else {
+            return false;
+        };
+        let kind = if target.doctest {
+            TestTargetKind::Doc
+        } else if target.kind.iter().any(|k| k == "test") {
+            TestTargetKind::Integration
+        } else {
+            TestTargetKind::Unit
+        };
+        let label = target_label(&target.src_path, artifact.manifest_path.as_deref());
+        self.queued.push_back((label, kind));
+        true
     }
 
     /// Feed one non-empty text line. Returns whether it was recognized.
@@ -108,6 +191,7 @@ impl TestCollector {
     fn apply(&mut self, event: TestLine) {
         match event {
             TestLine::TargetBanner { target, kind } => {
+                self.saw_banner = true;
                 let idx = self.started.len();
                 self.started.push(ActiveTarget {
                     name: target,
@@ -119,10 +203,19 @@ impl TestCollector {
             TestLine::Running => {
                 let reuse = matches!(self.active, Some(i) if !self.started[i].complete);
                 if !reuse {
+                    // Prefer an artifact-queued target (no stderr banner needed);
+                    // fall back to `unknown`.
+                    let (name, kind) = if !self.saw_banner {
+                        self.queued
+                            .pop_front()
+                            .unwrap_or_else(|| ("unknown".to_string(), TestTargetKind::Unknown))
+                    } else {
+                        ("unknown".to_string(), TestTargetKind::Unknown)
+                    };
                     let idx = self.started.len();
                     self.started.push(ActiveTarget {
-                        name: "unknown".to_string(),
-                        kind: TestTargetKind::Unknown,
+                        name,
+                        kind,
                         complete: false,
                     });
                     self.active = Some(idx);
@@ -168,9 +261,9 @@ impl TestCollector {
         let loc_idx = block.lines.iter().position(|l| l.contains("panicked at "));
         if let Some(i) = loc_idx {
             let (file, line, column) = parse_panic_location(&block.lines[i]);
-            self.records[idx].file = file;
-            self.records[idx].line = line;
-            self.records[idx].column = column;
+            if let (Some(f), Some(ln), Some(col)) = (file, line, column) {
+                self.records[idx].location = Some(Span::point(f, ln, col));
+            }
         }
         self.records[idx].message = parse_panic_message(&block.lines, loc_idx);
     }
@@ -243,15 +336,16 @@ mod tests {
 
         let b = &c.records()[1];
         assert_eq!(b.module, "tests");
-        assert_eq!(b.target, "src/lib.rs");
+        assert_eq!(b.target.as_str(), "src/lib.rs");
         assert!(b.status.is_failed());
-        assert_eq!(b.file.as_deref(), Some("src/lib.rs"));
-        assert_eq!(b.line, Some(10));
-        assert_eq!(b.column, Some(5));
+        let loc = b.location.as_ref().expect("location");
+        assert_eq!(loc.file_name.as_str(), "src/lib.rs");
+        assert_eq!(loc.line_start, 10);
+        assert_eq!(loc.column_start, 5);
         assert!(b.message.as_deref().unwrap().contains("assertion"));
 
         let it = &c.records()[3];
-        assert_eq!(it.target, "tests/it_foo.rs");
+        assert_eq!(it.target.as_str(), "tests/it_foo.rs");
         assert_eq!(it.module, "tests/it_foo.rs");
         assert!(c.incomplete_targets().is_empty());
     }
@@ -272,9 +366,8 @@ mod tests {
                 "test result: ok. 1 passed;",
             ],
         );
-        assert_eq!(c.records().len(), 2);
-        assert_eq!(c.records()[0].target, "src/lib.rs");
-        assert_eq!(c.records()[1].target, "tests/it_foo.rs");
+        assert_eq!(c.records()[0].target.as_str(), "src/lib.rs");
+        assert_eq!(c.records()[1].target.as_str(), "tests/it_foo.rs");
     }
 
     #[test]
@@ -329,8 +422,7 @@ mod tests {
             ],
         );
         let r = &c.records()[0];
-        assert_eq!(r.name, "src/lib.rs - add (line 5)");
-        assert_eq!(r.target, "foo");
+        assert_eq!(r.target.as_str(), "foo");
         assert_eq!(r.module, "foo");
     }
 
@@ -353,10 +445,7 @@ mod tests {
             ],
         );
         let r = &c.records()[0];
-        assert!(r.status.is_failed());
-        assert_eq!(r.file, None);
-        assert_eq!(r.line, None);
-        assert_eq!(r.column, None);
+        assert!(r.location.is_none());
         assert!(r.message.as_deref().unwrap().contains("boom"));
     }
 

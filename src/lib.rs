@@ -26,7 +26,9 @@ pub mod store;
 pub mod pipeline;
 pub(crate) mod stream;
 pub(crate) mod testcollector;
-pub use collect::{BuildDiagnostics, CollectedRun, collect_from_reader, collect_run_from_reader};
+pub use collect::{
+    BuildDiagnostics, DiagnosticTotals, RunReport, collect_from_reader, collect_run_from_reader,
+};
 pub use filter::{FilterConfig, LevelSelection};
 pub use fmt::{Format, render, render_json_output, render_status_line, render_tests_summary};
 pub use model::{DedupedDiagnostic, Diagnostic, Span, dedup};

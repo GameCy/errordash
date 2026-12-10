@@ -13,6 +13,11 @@ Capture always drives this collector alongside the diagnostics. There is no
 test-only mode; the collected report feeds the default tests block and the
 `--json-out` `tests` section.
 
+A `TestRecord` reuses the common model: its `target` is a
+[`model::SourcePath`](model.md), its failure location is a
+[`model::Span`](model.md) (a point span), and it implements `Located`,
+`Searchable`, and `FilterTarget` so the shared filter applies to records too.
+
 The module is split by the **data each part operates on**:
 
 - `model` — the value types (a record, its status, the target kind, the counts

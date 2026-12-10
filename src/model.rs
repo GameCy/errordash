@@ -6,13 +6,140 @@
 //!    JSON we care about (rustc diagnostics + the cargo envelope that wraps
 //!    them). These use tolerant `serde` (unknown fields ignored, optional values
 //!    liberally `Option`) as mandated by <https://doc.rust-lang.org/rustc/json.html>.
-//! 2. A **normalized** [`Diagnostic`] (plus [`Span`]) that both envelope shapes
-//!    collapse into, so all downstream code is producer-agnostic.
+//! 2. A **normalized** [`Diagnostic`] (plus the shared [`Span`] location) that
+//!    both envelope shapes collapse into, so all downstream code is
+//!    producer-agnostic.
+//!
+//! `Span`, [`SourcePath`], and the [`Located`] / [`Searchable`] / [`FilterTarget`]
+//! capability traits are the **common model**: diagnostics, test records,
+//! filtering, grouping, and storage all use the same location/path concepts
+//! instead of each re-deriving them.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+// ---------------------------------------------------------------------------
+// Common model: paths, locations, and capability traits
+// ---------------------------------------------------------------------------
+
+/// A source file path. Shared by diagnostic spans, test targets, group keys, and
+/// path filters, so path handling lives in one place.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SourcePath(String);
+
+impl SourcePath {
+    pub fn new(path: impl Into<String>) -> Self {
+        SourcePath(path.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Glob (`* ? [`) or case-sensitive substring match (the `--file` rule).
+    pub fn matches(&self, pattern: &str) -> bool {
+        crate::filter::file_matches(pattern, &self.0)
+    }
+
+    /// Is this path inside `root` (normalized on both sides)?
+    pub fn in_root(&self, root: &Path) -> bool {
+        crate::filter::path_in_root(&self.0, root)
+    }
+}
+
+impl std::fmt::Display for SourcePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for SourcePath {
+    fn from(s: &str) -> Self {
+        SourcePath(s.to_string())
+    }
+}
+
+impl From<String> for SourcePath {
+    fn from(s: String) -> Self {
+        SourcePath(s)
+    }
+}
+
+/// A source location: a file plus a start line/column (and an end for compiler
+/// spans). Test failures only know the start, so `end == start` there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub file_name: SourcePath,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub column_start: u32,
+    pub column_end: u32,
+}
+
+impl Span {
+    /// A full span (file + start + end).
+    pub fn new(
+        file: impl Into<SourcePath>,
+        line_start: u32,
+        column_start: u32,
+        line_end: u32,
+        column_end: u32,
+    ) -> Self {
+        Span {
+            file_name: file.into(),
+            line_start,
+            line_end,
+            column_start,
+            column_end,
+        }
+    }
+
+    /// A point span (start only); the end mirrors the start.
+    pub fn point(file: impl Into<SourcePath>, line: u32, column: u32) -> Self {
+        Span::new(file, line, column, line, column)
+    }
+
+    /// `file:line:column`.
+    pub fn label(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.file_name.as_str(),
+            self.line_start,
+            self.column_start
+        )
+    }
+}
+
+/// Anything with a source location (diagnostics, test records).
+pub trait Located {
+    fn location(&self) -> Option<&Span>;
+}
+
+/// Anything with text a `--match` / `--match-re` filter searches.
+pub trait Searchable {
+    fn search_text(&self) -> String;
+}
+
+/// Anything a [`FilterConfig`](crate::filter::FilterConfig) can select. Builds on
+/// [`Located`] + [`Searchable`]; `code`/`level` default to `None` so tests (which
+/// have neither) are exempt from the code and level selection rules.
+pub trait FilterTarget: Located + Searchable {
+    fn code(&self) -> Option<&str> {
+        None
+    }
+    fn level(&self) -> Option<&str> {
+        None
+    }
+    /// Build diagnostics are subject to code/level/workspace filters; test
+    /// records are not (those filters have no meaning for a record).
+    fn is_diagnostic(&self) -> bool {
+        false
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Normalized (public) model
@@ -46,11 +173,12 @@ impl Diagnostic {
         self.level == "warning"
     }
 
-    /// Serialize to the stable normalized JSON shape used by `--format json`.
+    /// Serialize to the flat per-diagnostic JSON shape (convenience; not the wire
+    /// schema).
     pub fn to_json(&self) -> serde_json::Value {
         let (file, line, column) = match &self.primary_span {
             Some(s) => (
-                json!(s.file_name),
+                json!(s.file_name.as_str()),
                 json!(s.line_start),
                 json!(s.column_start),
             ),
@@ -68,11 +196,37 @@ impl Diagnostic {
     }
 }
 
+impl Located for Diagnostic {
+    fn location(&self) -> Option<&Span> {
+        self.primary_span.as_ref()
+    }
+}
+
+impl Searchable for Diagnostic {
+    fn search_text(&self) -> String {
+        let mut text = self.message.clone();
+        if let Some(rendered) = &self.rendered {
+            text.push('\n');
+            text.push_str(rendered);
+        }
+        text
+    }
+}
+
+impl FilterTarget for Diagnostic {
+    fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+    fn level(&self) -> Option<&str> {
+        Some(&self.level)
+    }
+    fn is_diagnostic(&self) -> bool {
+        true
+    }
+}
+
 /// A diagnostic after deduplication: one representative diagnostic together with
 /// all the distinct locations where the same error occurred.
-///
-/// Dedup collapses a repeating error (e.g. cargo emits it once per target) into
-/// a single entry while preserving every occurrence via [`locations`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DedupedDiagnostic {
     /// The representative diagnostic (first occurrence).
@@ -84,15 +238,7 @@ pub struct DedupedDiagnostic {
 impl DedupedDiagnostic {
     /// Render all locations as `file:line:col` strings.
     pub fn location_labels(&self) -> Vec<String> {
-        self.locations
-            .iter()
-            .map(|s| {
-                format!(
-                    "{}:{}:{}",
-                    s.file_name, s.line_start, s.column_start
-                )
-            })
-            .collect()
+        self.locations.iter().map(Span::label).collect()
     }
 }
 
@@ -104,7 +250,7 @@ fn dedup_key(d: &Diagnostic) -> (String, String, String, String) {
     let file = d
         .primary_span
         .as_ref()
-        .map(|s| s.file_name.clone())
+        .map(|s| s.file_name.as_str().to_string())
         .unwrap_or_default();
     (
         d.code.clone().unwrap_or_default(),
@@ -147,35 +293,16 @@ pub fn dedup(diagnostics: Vec<Diagnostic>) -> Vec<DedupedDiagnostic> {
     groups.into_values().collect()
 }
 
-/// The focal source location of a diagnostic.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Span {
-    pub file_name: String,
-    pub line_start: u32,
-    pub line_end: u32,
-    pub column_start: u32,
-    pub column_end: u32,
-}
-
 // ---------------------------------------------------------------------------
 // Raw (deserialized) model
 // ---------------------------------------------------------------------------
 
 /// The cargo envelope: `{ "reason": "...", "message": { <rustc diagnostic> } }`.
-///
-/// `reason` and the nested `message` are modeled; `manifest_path` is retained
-/// (T001-E) so a member crate's relative `file_name` can be anchored to that
-/// crate's directory at parse time. Everything else (`package_id`, `target`,
-/// ...) is ignored.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CargoEnvelope {
     pub reason: String,
-    /// The building member crate's `Cargo.toml` path (absolute in practice).
-    /// Retained by T001-E to resolve relative `file_name`s; `None` for
-    /// non-`compiler-message` envelopes.
     #[serde(default)]
     pub manifest_path: Option<String>,
-    /// Present on `reason == "compiler-message"` lines; absent otherwise.
     #[serde(default)]
     pub message: Option<RawDiagnostic>,
 }
@@ -184,8 +311,6 @@ pub struct CargoEnvelope {
 /// (`"$message_type": "diagnostic"`) or nested under a cargo `message`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawDiagnostic {
-    /// Present on raw rustc output (`"diagnostic"`); absent inside the cargo
-    /// wrapper. Used only for top-level detection.
     #[serde(rename = "$message_type", default)]
     pub message_type: Option<String>,
     #[serde(default)]
@@ -229,13 +354,7 @@ impl RawDiagnostic {
             .spans
             .into_iter()
             .find(|s| s.is_primary)
-            .map(|s| Span {
-                file_name: s.file_name,
-                line_start: s.line_start,
-                line_end: s.line_end,
-                column_start: s.column_start,
-                column_end: s.column_end,
-            });
+            .map(|s| Span::new(s.file_name, s.line_start, s.column_start, s.line_end, s.column_end));
 
         let code = self
             .code
@@ -261,13 +380,7 @@ mod tests {
             level: level.into(),
             message: msg.into(),
             code: code.map(|c| c.into()),
-            primary_span: Some(Span {
-                file_name: file.into(),
-                line_start: line,
-                line_end: line,
-                column_start: 1,
-                column_end: 2,
-            }),
+            primary_span: Some(Span::point(file, line, 1)),
             rendered: None,
         }
     }
@@ -299,8 +412,6 @@ mod tests {
 
     #[test]
     fn dedup_merges_locations() {
-        // Same code+message+file+level, different lines => one error, locations
-        // merged. An exact duplicate line is not double-counted.
         let input = vec![
             d("error", Some("E0308"), "src/agg.rs", 10, "boom"),
             d("error", Some("E0308"), "src/agg.rs", 20, "boom"),
@@ -317,7 +428,7 @@ mod tests {
         let input = vec![
             d("error", Some("E0308"), "a.rs", 1, "boom"),
             d("error", Some("E0277"), "a.rs", 1, "boom"),
-            d("error", Some("E0308"), "b.rs", 1, "boom"), // different file
+            d("error", Some("E0308"), "b.rs", 1, "boom"),
         ];
         assert_eq!(dedup(input).len(), 3);
     }

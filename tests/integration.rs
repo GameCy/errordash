@@ -192,7 +192,7 @@ fn file_filter_selects_one_member() {
     let kept = cfg.apply(all(&ds));
     assert_eq!(kept.len(), 1);
     assert_eq!(
-        kept[0].primary_span.as_ref().unwrap().file_name,
+        kept[0].primary_span.as_ref().unwrap().file_name.as_str(),
         "/ws/crates/foo/src/lib.rs"
     );
 }
@@ -208,7 +208,7 @@ fn workspace_only_keeps_members_drops_outside() {
     assert_eq!(kept.len(), 2);
     assert!(kept
         .iter()
-        .all(|d| d.primary_span.as_ref().unwrap().file_name.starts_with("/ws/")));
+        .all(|d| d.primary_span.as_ref().unwrap().file_name.as_str().starts_with("/ws/")));
 }
 
 #[test]
@@ -297,11 +297,14 @@ fn library_capture_load_and_refilter() {
     let dir = temp_store_dir("lib-flow");
     let input = fixture("sample-cargo-stream.ndjson");
 
-    // capture() returns the dash id + full pool directly.
-    let (id, pool) = errordash::capture(std::io::Cursor::new(&input), &dir, None)
+    // capture() returns the dash id + full RunReport directly.
+    let (id, report) = errordash::capture(std::io::Cursor::new(&input), &dir, None)
         .expect("capture should return an id");
     assert!(id.starts_with("D-"));
-    assert_eq!(pool.len(), 3);
+    assert_eq!(
+        report.diagnostics.errors.len() + report.diagnostics.warnings.len(),
+        3
+    );
 
     // Reload the stored dash.
     let dash = errordash::load(&dir, &id).expect("load");

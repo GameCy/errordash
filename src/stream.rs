@@ -44,7 +44,14 @@ pub(crate) fn drive<R: BufRead>(
 
         match classify_line(&line) {
             LineClass::Diagnostic(d) => diagnostics.note_diagnostic(d),
-            LineClass::KnownNonDiagnostic => diagnostics.note_known_non_diagnostic(),
+            LineClass::KnownNonDiagnostic => {
+                diagnostics.note_known_non_diagnostic();
+                // A `compiler-artifact` for a test target informs attribution
+                // even without the stderr `Running …` banner.
+                if let Some(t) = tests.as_mut() {
+                    let _ = t.observe_artifact(&line);
+                }
+            }
             LineClass::Unrecognized => {
                 let consumed = match tests.as_mut() {
                     Some(t) => t.observe(&line) == Consumed::Yes,
@@ -128,6 +135,37 @@ mod tests {
         let names: Vec<&str> = t.records().iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["a", "b"]);
         assert!(t.incomplete_targets().is_empty());
+    }
+
+    #[test]
+    fn artifacts_attribute_targets_without_stderr_banner() {
+        // No `Running …` banner (it would be stderr): the compiler-artifact JSON
+        // alone must attribute the run block to src/lib.rs.
+        let artifact = r#"{"reason":"compiler-artifact","manifest_path":"/ws/foo/Cargo.toml","profile":{"test":true,"opt_level":"0"},"target":{"kind":["lib"],"src_path":"/ws/foo/src/lib.rs","doctest":false}}"#;
+        let stream = format!(
+            "{artifact}\nrunning 1 test\ntest a ... ok\ntest result: ok. 1 passed;\n"
+        );
+        let mut d = BuildDiagnostics::default();
+        let mut t = TestCollector::new();
+        drive(Cursor::new(stream), &mut d, Some(&mut t));
+        assert_eq!(t.records().len(), 1);
+        assert_eq!(t.records()[0].target.as_str(), "src/lib.rs");
+        assert_eq!(t.records()[0].module, "(root)");
+        assert!(t.incomplete_targets().is_empty());
+    }
+
+    #[test]
+    fn banner_still_wins_when_present() {
+        // With a banner, the banner label is used and the artifact is ignored.
+        let artifact = r#"{"reason":"compiler-artifact","manifest_path":"/ws/foo/Cargo.toml","profile":{"test":true},"target":{"kind":["lib"],"src_path":"/ws/foo/src/lib.rs"}}"#;
+        let stream = format!(
+            "{artifact}\nRunning unittests src/lib.rs (bin)\nrunning 1 test\ntest a ... ok\ntest result: ok. 1 passed;\n"
+        );
+        let mut d = BuildDiagnostics::default();
+        let mut t = TestCollector::new();
+        drive(Cursor::new(stream), &mut d, Some(&mut t));
+        assert_eq!(t.records()[0].target.as_str(), "src/lib.rs");
+        assert_eq!(t.incomplete_targets().len(), 0);
     }
 
     #[test]

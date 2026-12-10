@@ -30,11 +30,13 @@ retained, everything else is counted, and the counts enable the
 - A read error ends ingestion gracefully as if the stream ended.
 - `collect_from_reader` delegates the read loop to [`stream::drive`](stream.md)
   with no test bucket; `collect_run_from_reader` drives it with **both** buckets
-  and returns `CollectedRun { diagnostics, tests }`. `BuildDiagnostics` exposes
-  the per-kind absorb methods (`note_diagnostic`, `note_known_non_diagnostic`,
-  `note_skipped`) the router calls.
-- `BuildDiagnostics::from_pool` builds totals from an already-collected pool (a
-  loaded dash) for the status line.
+  and returns `RunReport { diagnostics, tests }` where `tests` is a finalized
+  `TestReport`. `BuildDiagnostics` exposes the per-kind absorb methods
+  (`note_diagnostic`, `note_known_non_diagnostic`, `note_skipped`) the router
+  calls.
+- `BuildDiagnostics::totals()` returns a [`DiagnosticTotals`] (counts only);
+  `DiagnosticTotals::from_pool` does the same from a raw pool (a loaded dash) —
+  no diagnostics are retained, so the status line never clones the pool.
 
 ## Rules and invariants
 

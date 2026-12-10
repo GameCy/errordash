@@ -10,7 +10,7 @@
 
 use strip_ansi_escapes::strip_str;
 
-use crate::collect::BuildDiagnostics;
+use crate::collect::DiagnosticTotals;
 use crate::model::{DedupedDiagnostic, Diagnostic};
 use crate::testcollector::{Counts, TestReport};
 
@@ -131,21 +131,15 @@ fn count_row(name: &str, c: &Counts) -> String {
 
 /// One-line totals status for human output when there is nothing to render
 /// (e.g. a clean run with warnings hidden). Counts come from the total pool.
-pub fn render_status_line(summary: &BuildDiagnostics, warnings_shown: bool) -> String {
-    let hidden = if !warnings_shown && !summary.warnings.is_empty() {
-        format!(
-            " - {} warning(s) hidden; pass --warnings",
-            summary.warnings.len()
-        )
+pub fn render_status_line(totals: &DiagnosticTotals, warnings_shown: bool) -> String {
+    let hidden = if !warnings_shown && totals.warnings > 0 {
+        format!(" - {} warning(s) hidden; pass --warnings", totals.warnings)
     } else {
         String::new()
     };
     format!(
         "errordash: {} error(s), {} warning(s) ({} lines skipped){}\n",
-        summary.errors.len(),
-        summary.warnings.len(),
-        summary.skipped_lines,
-        hidden,
+        totals.errors, totals.warnings, totals.skipped_lines, hidden,
     )
 }
 
@@ -366,14 +360,8 @@ mod tests {
     #[test]
     fn status_line_reports_totals_from_pool() {
         // Totals come from the collected pool, not the filtered/displayed slice.
-        let summary = BuildDiagnostics {
-            errors: vec![mk("E0308", "src/a.rs", "x"), mk("E0277", "src/b.rs", "z")],
-            warnings: vec![mk("W", "src/c.rs", "w")],
-            skipped_lines: 4,
-            total_lines: 6,
-            recognized_lines: 3,
-        };
-        let out = render_status_line(&summary, false);
+        let totals = DiagnosticTotals { errors: 2, warnings: 1, skipped_lines: 4 };
+        let out = render_status_line(&totals, false);
         assert!(out.contains("2 error(s)"), "got:\n{out}");
         assert!(out.contains("1 warning(s)"), "got:\n{out}");
         assert!(out.contains("4 lines skipped"), "got:\n{out}");
@@ -382,14 +370,8 @@ mod tests {
 
     #[test]
     fn status_line_hides_warnings_hint_when_shown() {
-        let summary = BuildDiagnostics {
-            errors: vec![],
-            warnings: vec![mk("W", "src/c.rs", "w")],
-            skipped_lines: 0,
-            total_lines: 1,
-            recognized_lines: 1,
-        };
-        let out = render_status_line(&summary, true);
+        let totals = DiagnosticTotals { errors: 0, warnings: 1, skipped_lines: 0 };
+        let out = render_status_line(&totals, true);
         assert!(!out.contains("hidden"), "no hint when warnings shown:\n{out}");
     }
 
@@ -449,7 +431,7 @@ mod tests {
     fn test_report_two_modules() -> TestReport {
         use crate::testcollector::model::{TestTargetKind, TestRecord, TestStatus};
         let mut failed = TestRecord::new("tests::b", "src/lib.rs", TestTargetKind::Unit, TestStatus::failed());
-        failed.file = Some("src/lib.rs".into());
+        failed.location = Some(Span::point("src/lib.rs", 1, 1));
         let records = vec![
             TestRecord::new("tests::a", "src/lib.rs", TestTargetKind::Unit, TestStatus::passed()),
             failed,
@@ -479,7 +461,7 @@ mod tests {
     #[test]
     fn tests_by_module_single_module_omits_totals() {
         let mut report = test_report_two_modules();
-        report.tests.retain(|r| r.target == "src/lib.rs");
+        report.tests.retain(|r| r.target.as_str() == "src/lib.rs");
         let out = render_tests_summary(&report, true, false);
         assert!(out.contains("tests"));
         assert!(!out.contains("\ntotals:"));

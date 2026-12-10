@@ -12,8 +12,9 @@ combine with OR. This module also owns path-containment logic used by
 
 - Hold the resolved filter configuration (codes, exclusions, files, message
   matches, regexes, level selection, workspace root).
-- Build a single combined predicate from that configuration.
-- Apply the predicate to a diagnostic list while preserving order.
+- Build a single combined predicate over [`model::FilterTarget`](model.md)
+  (diagnostics or test records) from that configuration.
+- Apply the predicate to a list while preserving order.
 - Provide file-pattern matching (glob or substring) and robust workspace-root
   containment.
 
@@ -39,6 +40,11 @@ combine with OR. This module also owns path-containment logic used by
 ## Rules and invariants
 
 - AND across filter types, OR within a type.
+- One generic `apply<T: FilterTarget>` serves diagnostics and test records. The
+  capability traits ([`Located`], [`Searchable`], and the `FilterTarget` code/
+  level hooks) live in [model.md](model.md); there is no separate test filter.
+  Code/level/workspace filters apply only to build diagnostics
+  (`FilterTarget::is_diagnostic`); file/match filters apply to both.
 - The level selection is two independent toggles: **errors** (default on) and
   **warnings** (default off). `--warnings` turns warnings on; `--no-errors`
   turns errors off. `--no-errors` *without* `--warnings` selects nothing and

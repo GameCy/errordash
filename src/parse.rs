@@ -66,8 +66,9 @@ pub fn classify_line(line: &str) -> LineClass {
                                 let base = std::path::Path::new(mp)
                                     .parent()
                                     .unwrap_or_else(|| std::path::Path::new(mp));
-                                let resolved = base.join(&span.file_name);
-                                span.file_name = resolved.to_string_lossy().to_string();
+                                let resolved = base.join(span.file_name.as_str());
+                                span.file_name =
+                                    crate::model::SourcePath::new(resolved.to_string_lossy().to_string());
                             }
                             return LineClass::Diagnostic(d);
                         }
@@ -126,7 +127,7 @@ mod tests {
         assert_eq!(d.message, "mismatched types");
         assert_eq!(d.code.as_deref(), Some("E0308"));
         let span = d.primary_span.expect("primary span");
-        assert_eq!(span.file_name, "src/lib.rs");
+        assert_eq!(span.file_name.as_str(), "src/lib.rs");
         assert_eq!(span.line_start, 2);
         assert_eq!(span.column_start, 5);
         assert!(d.rendered.is_some());
@@ -138,7 +139,7 @@ mod tests {
         assert!(d.is_warning());
         assert_eq!(d.level, "warning");
         assert_eq!(d.code.as_deref(), Some("unused_variables"));
-        assert_eq!(d.primary_span.unwrap().file_name, "lib.rs");
+        assert_eq!(d.primary_span.unwrap().file_name.as_str(), "lib.rs");
     }
 
     // A cargo `compiler-message` from a workspace member crate, carrying a
@@ -152,7 +153,7 @@ mod tests {
     fn cargo_message_resolves_relative_file_via_manifest_path() {
         let d = parse_line(CARGO_MULTI_RELATIVE).expect("should parse a diagnostic");
         assert_eq!(
-            d.primary_span.unwrap().file_name,
+            d.primary_span.unwrap().file_name.as_str(),
             "/ws/crates/foo/src/lib.rs"
         );
     }
@@ -161,7 +162,7 @@ mod tests {
     fn cargo_message_keeps_absolute_file() {
         let d = parse_line(CARGO_MULTI_ABSOLUTE).expect("should parse a diagnostic");
         // Path::join leaves an already-absolute file_name unchanged.
-        assert_eq!(d.primary_span.unwrap().file_name, "/abs/src/lib.rs");
+        assert_eq!(d.primary_span.unwrap().file_name.as_str(), "/abs/src/lib.rs");
     }
 
     #[test]
@@ -169,7 +170,7 @@ mod tests {
         // No `manifest_path` on raw rustc input -> relative path is untouched
         // (BUG-1 root-anchoring behavior preserved downstream in filter.rs).
         let d = parse_line(RUSTC_WARNING).expect("should parse a diagnostic");
-        assert_eq!(d.primary_span.unwrap().file_name, "lib.rs");
+        assert_eq!(d.primary_span.unwrap().file_name.as_str(), "lib.rs");
     }
 
     #[test]

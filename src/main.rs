@@ -130,16 +130,16 @@ fn main() {
     // Two modes differ only in where `all` (the full, unfiltered pool) comes
     // from. Diagnostics and tests are always collected together from stdin.
     let mut test_report: Option<errordash::TestReport> = None;
-    let (all, query_root, result): (
+    let (all, query_root, totals): (
         Vec<errordash::Diagnostic>,
         Option<PathBuf>,
-        BuildDiagnostics,
+        errordash::DiagnosticTotals,
     ) = if let Some(id) = &cli.dash_id {
         // Query mode: load a stored dash, ignore stdin.
         match load(&store_dir, id) {
             Some(dash) => {
-                let result = BuildDiagnostics::from_pool(&dash.diagnostics);
-                (dash.diagnostics, dash.root.map(PathBuf::from), result)
+                let totals = errordash::DiagnosticTotals::from_pool(&dash.diagnostics);
+                (dash.diagnostics, dash.root.map(PathBuf::from), totals)
             }
             None => {
                 eprintln!(
@@ -156,24 +156,17 @@ fn main() {
             return;
         }
 
-        let collected = errordash::collect_run_from_reader(io::stdin().lock());
-        let result = collected.diagnostics;
+        let report = errordash::collect_run_from_reader(io::stdin().lock());
+        let totals = report.diagnostics.totals();
 
-        if result.is_empty_input() || result.looks_like_non_json_input() {
-            hint(&result);
-        }
-
-        if !collected.tests.records().is_empty() {
-            test_report = Some(errordash::TestReport::from_records(
-                collected.tests.records().to_vec(),
-                collected.tests.incomplete_targets().to_vec(),
-            ));
+        if report.diagnostics.is_empty_input() || report.diagnostics.looks_like_non_json_input() {
+            hint(&report.diagnostics);
         }
 
         // Combine errors + warnings into one pool to filter uniformly.
         let mut all: Vec<errordash::Diagnostic> = Vec::new();
-        all.extend(result.errors.clone());
-        all.extend(result.warnings.clone());
+        all.extend(report.diagnostics.errors.iter().cloned());
+        all.extend(report.diagnostics.warnings.iter().cloned());
 
         // Persist the FULL pool (best-effort; never abort if storage is
         // unavailable). Skipping an empty capture avoids useless dashes.
@@ -193,7 +186,11 @@ fn main() {
             }
         }
 
-        (all, resolve_workspace_root(None), result)
+        if !report.tests.tests.is_empty() {
+            test_report = Some(report.tests);
+        }
+
+        (all, resolve_workspace_root(None), totals)
     };
 
     // Translate the CLI flags into a filter configuration.
@@ -238,7 +235,7 @@ fn main() {
         // Human formats: if there is nothing to render (e.g. 0 errors, warnings
         // hidden), still report the totals so a clean run is not silent.
         if text.trim().is_empty() {
-            text = errordash::render_status_line(&result, cli.warnings);
+            text = errordash::render_status_line(&totals, cli.warnings);
         }
         if let Some(report) = &test_report {
             if !text.is_empty() && !text.ends_with('\n') {
