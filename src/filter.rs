@@ -16,6 +16,76 @@ use crate::testcollector::TestRecord;
 /// A predicate deciding whether a single diagnostic is kept.
 pub type Predicate = Box<dyn Fn(&Diagnostic) -> bool>;
 
+/// Which diagnostic levels to keep. Errors are kept by default and warnings are
+/// opt-in, so the default output is the errors ("noise reduction by default").
+///
+/// Only errors (including internal compiler errors) and warnings are ever
+/// retained upstream, so this is a pair of independent toggles rather than an
+/// open-ended level list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LevelSelection {
+    /// Keep errors (and internal compiler errors). Default: on.
+    pub errors: bool,
+    /// Keep warnings. Default: off.
+    pub warnings: bool,
+}
+
+impl Default for LevelSelection {
+    fn default() -> Self {
+        LevelSelection {
+            errors: true,
+            warnings: false,
+        }
+    }
+}
+
+impl LevelSelection {
+    /// Keep errors only (the default).
+    pub fn errors_only() -> Self {
+        LevelSelection {
+            errors: true,
+            warnings: false,
+        }
+    }
+
+    /// Keep warnings only (`--no-errors --warnings`).
+    pub fn warnings_only() -> Self {
+        LevelSelection {
+            errors: false,
+            warnings: true,
+        }
+    }
+
+    /// Keep everything retained (`--warnings`).
+    pub fn all() -> Self {
+        LevelSelection {
+            errors: true,
+            warnings: true,
+        }
+    }
+
+    /// Keep nothing (`--no-errors` without `--warnings`).
+    pub fn none() -> Self {
+        LevelSelection {
+            errors: false,
+            warnings: false,
+        }
+    }
+
+    /// Does this selection keep a diagnostic with the given normalized level?
+    ///
+    /// Any non-warning level is treated as an error, matching
+    /// `Diagnostic::is_error` / `is_warning` (the collector retains only these
+    /// two levels).
+    pub fn keeps(&self, level: &str) -> bool {
+        if level == "warning" {
+            self.warnings
+        } else {
+            self.errors
+        }
+    }
+}
+
 /// Resolved filter configuration.
 pub struct FilterConfig {
     /// Codes to keep (OR). Empty = no code restriction.
@@ -30,8 +100,8 @@ pub struct FilterConfig {
     pub match_all: bool,
     /// Regexes to match in message/rendered (OR). Empty = none.
     pub match_res: Vec<Regex>,
-    /// Levels to keep (exact string match, OR). Empty = keep all levels.
-    pub levels: Vec<String>,
+    /// Which levels to keep (errors on by default; warnings opt-in).
+    pub levels: LevelSelection,
     /// If set, keep only diagnostics whose primary span is inside this root.
     pub workspace_root: Option<PathBuf>,
 }
@@ -45,23 +115,25 @@ impl Default for FilterConfig {
             matches: Vec::new(),
             match_all: false,
             match_res: Vec::new(),
-            levels: Vec::new(),
+            levels: LevelSelection::default(),
             workspace_root: None,
         }
     }
 }
 
 impl FilterConfig {
-    /// Does any filter type restrict the output? Used to decide whether a filter
-    /// is active at all.
+    /// Is this configuration a complete pass-through (no filter can change the
+    /// input)? True only when no code/file/match/workspace filter is set *and*
+    /// both levels are kept.
     pub fn is_empty(&self) -> bool {
         self.codes.is_empty()
             && self.exclude_codes.is_empty()
             && self.files.is_empty()
             && self.matches.is_empty()
             && self.match_res.is_empty()
-            && self.levels.is_empty()
             && self.workspace_root.is_none()
+            && self.levels.errors
+            && self.levels.warnings
     }
 
     /// Build the combined predicate. Different types AND; values within a type OR.
@@ -72,7 +144,7 @@ impl FilterConfig {
         let matches = self.matches.clone();
         let match_all = self.match_all;
         let match_res = self.match_res.clone();
-        let levels = self.levels.clone();
+        let levels = self.levels;
         let root = self.workspace_root.clone();
 
         Box::new(move |d: &Diagnostic| -> bool {
@@ -104,8 +176,8 @@ impl FilterConfig {
                 }
             }
 
-            // --level (exact OR)
-            if !levels.is_empty() && !levels.iter().any(|l| l == &d.level) {
+            // level selection: errors by default, warnings opt-in
+            if !levels.keeps(&d.level) {
                 return false;
             }
 
@@ -137,19 +209,17 @@ impl FilterConfig {
         })
     }
 
-    /// Apply this filter to a list of diagnostics, preserving order.
+    /// Apply this filter to a list of diagnostics, preserving order. The level
+    /// selection always applies, even when no other filter is set.
     pub fn apply(&self, diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
-        if self.is_empty() {
-            return diagnostics;
-        }
         let p = self.predicate();
         diagnostics.into_iter().filter(|d| p(d)).collect()
     }
 
     /// Does any filter meaningful for test records restrict the output?
     ///
-    /// Code, level, and workspace filters have no meaning for a record, so only
-    /// a file or message/match/regex filter can restrict a record list.
+    /// Code, level-selection, and workspace filters have no meaning for a record,
+    /// so only a file or message/match/regex filter can restrict a record list.
     fn restricts_tests(&self) -> bool {
         !self.files.is_empty() || !self.matches.is_empty() || !self.match_res.is_empty()
     }
@@ -377,14 +447,38 @@ mod tests {
     }
 
     #[test]
-    fn level_filter() {
-        let mut cfg = FilterConfig::default();
-        cfg.levels = vec!["error".into()];
+    fn level_selection_defaults_to_errors_only() {
         let ds = vec![
             diag("error", None, "a.rs", "x"),
             diag("warning", None, "a.rs", "x"),
         ];
-        assert_eq!(cfg.apply(ds).len(), 1);
+        // Default: errors kept, warnings hidden.
+        assert_eq!(FilterConfig::default().apply(ds.clone()).len(), 1);
+
+        // --warnings: both kept.
+        let mut all = FilterConfig::default();
+        all.levels = LevelSelection::all();
+        assert_eq!(all.apply(ds.clone()).len(), 2);
+
+        // --no-errors --warnings: warnings only.
+        let mut only_warn = FilterConfig::default();
+        only_warn.levels = LevelSelection::warnings_only();
+        let kept = only_warn.apply(ds.clone());
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].level, "warning");
+
+        // --no-errors alone: nothing selected.
+        let mut none = FilterConfig::default();
+        none.levels = LevelSelection::none();
+        assert_eq!(none.apply(ds).len(), 0);
+
+        // Internal compiler errors count as errors.
+        assert_eq!(
+            FilterConfig::default()
+                .apply(vec![diag("error: internal compiler error", None, "a.rs", "x")])
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -456,10 +550,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_config_passthrough() {
+    fn empty_config_still_applies_level_selection() {
         let cfg = FilterConfig::default();
-        let ds = vec![diag("error", None, "a.rs", "x")];
-        assert_eq!(cfg.apply(ds).len(), 1);
+        assert_eq!(cfg.apply(vec![diag("error", None, "a.rs", "x")]).len(), 1);
+        // Warnings are dropped even with no other filters set.
+        assert_eq!(cfg.apply(vec![diag("warning", None, "a.rs", "x")]).len(), 0);
     }
 
     fn rec(name: &str, status: TestStatus, file: Option<&str>, msg: Option<&str>) -> TestRecord {
@@ -525,7 +620,7 @@ mod tests {
         ];
         let mut cfg = FilterConfig::default();
         cfg.codes = vec!["E0308".into()];
-        cfg.levels = vec!["error".into()];
+        cfg.levels = LevelSelection::none();
         cfg.workspace_root = Some(std::path::PathBuf::from("/nonexistent"));
         assert_eq!(cfg.apply_tests(records).len(), 2);
     }

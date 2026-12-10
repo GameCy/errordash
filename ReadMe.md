@@ -66,37 +66,106 @@ Filter *types* combine with **AND**; multiple *values* within a type combine wit
 | `--match "aggregator::" "sum()"` | Keep diagnostics whose message (or `rendered`) contains any of these substrings (OR). |
 | `--match-all` | Require **all** `--match` substrings (AND). |
 | `--match-re <regex>` | Keep diagnostics whose message matches the regex (repeatable; OR). |
-| `--level error\|warning` | Keep only the given levels (exact; OR). |
+| `--warnings` | Also include warnings (**errors are shown by default**). |
+| `--no-errors` | Suppress errors (combine with `--warnings` to show warnings only). |
 | `--workspace-only` | Keep only diagnostics whose primary span is inside the workspace root (auto-detected from `CARGO_MANIFEST_DIR` / `cargo locate-project`; override with `--root <path>`). |
 | `--dedup` | Collapse repeating errors into **one entry** carrying **all their distinct locations** (e.g. when cargo emits the same error once per target). |
 | `--limit N` | Keep only the first N diagnostics after filtering. |
 | `--first` | Keep only the first diagnostic after filtering. |
+
+> **Errors by default — for the output only.** `errordash` prints **errors only**
+> unless `--warnings` is given. `--no-errors` drops errors; `--no-errors
+> --warnings` prints warnings only. These flags change what is **printed/queried**,
+> never what is **stored**: every capture still persists the full errors+warnings
+> pool, so a later `--dash-id … --warnings` query shows warnings with no recapture.
+> The `summary` format is the exception: it reports the **total** pool regardless
+> of these flags. There is no `--level` flag, and only errors/warnings are ever
+> collected.
 
 > `--package` / `--target` filters are **not** implemented yet (they require
 > envelope fields the current model does not retain).
 
 ## Output formats
 
-Choose with `--format <name>` (default `rendered`):
+Human diagnostics rendering is chosen with `--format <name>` (default `rendered`):
 
 | Format | Description |
 |---|---|
 | `rendered` | The verbatim `rendered` blocks from the compiler. With `--dedup`, lists each error's locations. |
 | `compact` | One line per diagnostic: `file:line:col LEVEL CODE message`. |
-| `json` | A stable normalized JSON array (one object per diagnostic) with these fields: `level` (string), `message` (string), `code` (string or `null`), `file` (for `cargo` input: an **absolute path resolved against the emitting member crate's `manifest_path` directory** — a member built from `crates/foo` with a relative `file_name` becomes `<root>/crates/foo/<file_name>`; already-absolute paths are kept as-is; for raw `rustc` input: the compiler-emitted path, relative to the build root or absolute as rustc emitted it), `line` (primary span start, integer), `column` (primary span start, integer), `rendered` (compiler `rendered` block or `null`). When `--dedup` is used, each object also has `locations`: an array of `{ "file", "line", "column" }` for every distinct occurrence. This schema is intended to be stable for programmatic consumers. |
-| `summary` | Counts + a **histogram of codes** and **per-file counts** (the "epicenter" of the build). |
 
-## Test reporting (`--tests`)
+JSON for **all** output (diagnostics and tests) is emitted with `--json-out`,
+which overrides `--format`.
 
-When tests run, the harness prints human-readable text (`running N tests`,
-`test <name> ... ok`, panic blocks, `test result: …`) onto the same stream as the
-compiler's JSON. `--tests` reads that mixed stream, automatically distinguishes
-the JSON diagnostics from the harness text, and writes one record per executed
-test (plus a summary) instead of a diagnostic report.
+### JSON output (`--json-out`)
+
+One pretty document. Diagnostics are grouped by primary file so the path and span
+keys are not repeated; each diagnostic is one line with inline tuples. When the
+stream contained test-harness output, a `tests` report is included.
+
+```json
+{
+  "diagnostics": {
+    "version": 2,
+    "files": [
+      {
+        "file": "src/main.rs",
+        "diagnostics": [
+          {"diag": ["error", "E0308", "mismatched types"], "span": [3, 5, 3, 9], "rendered": "error[E0308]: …"}
+        ]
+      }
+    ],
+    "unattributed": []
+  },
+  "tests": {
+    "tests": [ "…one record per test…" ],
+    "summary": { "totals": { "passed": 83, "failed": 1, "ignored": 0, "measured": 0 } },
+    "incomplete_targets": [],
+    "success": false
+  }
+}
+```
+
+- `diag` is `[level, code-or-null, message]`; `span` is
+  `[line_start, column_start, line_end, column_end]` (`null` when absent).
+- Diagnostics without a primary span go to `unattributed`.
+- A deduplicated entry adds `locations` (span tuples).
+- `tests.summary` carries only `totals` by default; `--by-module` adds
+  `by_module` and `by_target`.
+- `tests` is omitted when no test was parsed, and in `--dash-id` query mode (test
+  results are not stored).
+
+## Default output
+
+`errordash` prints rendered error blocks. If there is nothing to render (a clean
+run, or warnings hidden by the default errors-only selection), it prints a
+one-line total-pool status:
+
+```text
+errordash: 0 error(s), 7 warning(s) (0 lines skipped) - 7 warning(s) hidden; pass --warnings
+```
+
+When the stream also contained test-harness output, a tests block is appended.
+The default is a single totals line:
+
+```text
+errordash tests: 83 passed, 1 failed, 0 ignored, 0 measured
+```
+
+Add `--by-module` to expand it to per-module and per-target counts (plus grand
+totals when more than one module is present).
+
+## Test reporting (automatic)
+
+Test parsing is always on: capture scans the same stream for the harness text
+(`running N tests`, `test <name> ... ok`, panic blocks, `test result: …`)
+alongside the compiler JSON. There is no separate test mode and no `--tests`
+flag.
 
 ```bash
-cargo test --message-format=json 2>&1 | errordash --tests --format json
-cargo test --message-format=json 2>&1 | errordash --tests-summary
+cargo test --message-format=json 2>&1 | errordash              # diagnostics + tests totals
+cargo test --message-format=json 2>&1 | errordash --by-module   # + per-module analytics
+cargo test --message-format=json 2>&1 | errordash --json-out    # JSON for both
 ```
 
 ### `2>&1` is needed for target attribution
@@ -111,33 +180,27 @@ Cargo splits the two outputs across streams:
 
 So:
 
-- **Without `2>&1`** (`cargo test --message-format=json | errordash --tests-summary`),
-  the per-test lines still arrive and **per-module counts are correct** (because
+- **Without `2>&1`** (`cargo test --message-format=json | errordash`), the
+  per-test lines still arrive and **per-module counts are correct** (because
   `module` is derived from the test name), but the target banner never reaches
   errordash: `by target` is `unknown`, and a target that crashed without a
   `test result:` line cannot be reported as incomplete.
 - **With `2>&1`**, the banner is included, so errordash reports real targets
   (`by target: src/lib.rs`) and can list `incomplete targets:`.
 
-Use `2>&1` whenever you want target-level rows or incomplete-target detection;
-stdout-only (`... | errordash --tests-summary`) is enough if you only need
-per-module counts. Merging stderr also brings cargo's `Compiling`/`Finished`
-progress into the stream; errordash skips those lines.
+Use `2>&1` whenever you want target-level rows or incomplete-target detection.
+Merging stderr also brings cargo's `Compiling`/`Finished` progress into the
+stream; errordash skips those lines.
 
-- `--tests` enables test-reporting mode (JSON report by default).
-- `--tests-summary` prints the human summary instead (and implies `--tests`).
 - Each record carries `name`, `module`, `target`, `status`
-  (`passed|failed|ignored|measured`), and, for failures, `message` and
-  `file`/`line`/`column`. Ignored tests may carry `ignored_reason`.
-- The report is `{ "tests": [...], "summary": { "by_module", "by_target",
-  "totals" }, "incomplete_targets": [...], "success": bool }`. `success` is false
-  if any test failed or any target started but emitted no final `test result:`
-  line.
-- The file/message/limit/first filters apply to records: `--file` matches a
-  failure's source file, `--match` matches the name/message.
-- Without `--tests`/`--tests-summary`, behavior is exactly as before, and test
-  results are never persisted.
-
+  (`passed|failed|ignored|measured`); failures also carry `message` and
+  `file`/`line`/`column`; an ignored test may carry `ignored_reason`.
+- `--by-module` controls whether per-module/per-target analytics appear (both the
+  human block and `--json-out`). The default is totals only.
+- Diagnostics filters (`--file`, `--match`, …), `--dedup`, `--limit`, and
+  `--first` affect the diagnostics output only; the tests block always reports
+  the full parsed run.
+- Test results are never persisted.
 ## Dash store (capture & query)
 
 errordash can persist the diagnostics it collects to a *dash* file and replay
@@ -164,10 +227,10 @@ normal filter/format:
 
     errordash --dash-id D-017 --code E0308,E0277
     errordash --dash-id D-017 --file model.rs
-    errordash --dash-id D-017 --format summary
+    errordash --dash-id D-017 --warnings
 
 All filters (--code, --exclude-code, --file, --match, --match-all,
---match-re, --level, --workspace-only, --dedup, --limit, --first)
+--match-re, --warnings, --no-errors, --workspace-only, --dedup, --limit, --first)
 and formats work exactly as on the live stream. For --workspace-only the
 original capture root is reused so relative-path containment matches the build.
 
@@ -176,8 +239,10 @@ original capture root is reused so relative-path containment matches the build.
 
 Dashes live in <workspace-root>/target/.errordash/store-NNN.json by default
 (create_dir is best-effort; if it fails, capture still prints and just skips
-persistence). The JSON file is a stable DashStore with version, id,
-created_at, root, stats, and the full diagnostics array.
+persistence). The JSON file is a stable DashStore with `version`, `id`,
+`created_at`, `root`, `source`, `stats`, and a **grouped-by-file** diagnostic
+body (`files` groups plus `unattributed`) — the same shape as the `--json-out` diagnostics object.
+Version 1 dashes (flat `diagnostics` array) still load.
 `--no-ansi` strips ANSI color codes from any format.
 
 ## Examples
@@ -189,20 +254,21 @@ cargo check --message-format=json | errordash --code E0308 --format compact
 # Errors mentioning a specific module, showing all their locations
 cargo check --message-format=json | errordash --match "aggregator::" --dedup
 
-# Where are the errors concentrated? (code + file histogram)
-cargo check --message-format=json | errordash --format summary
-
 # Machine-readable, only inside the current workspace
-cargo check --message-format=json | errordash --workspace-only --format json
+cargo check --message-format=json | errordash --workspace-only --json-out
+
+# Test run: diagnostics + tests totals (2>&1 for target attribution)
+cargo test --message-format=json 2>&1 | errordash
+
+# Test run with per-module analytics
+cargo test --message-format=json 2>&1 | errordash --by-module
+
+# Machine-readable diagnostics + tests
+cargo test --message-format=json 2>&1 | errordash --json-out
 
 # One error at a time (agent loop)
 cargo check --message-format=json | errordash --first --format compact
 
-# Per-module test summary (2>&1 so the target banner on stderr is included)
-cargo test --message-format=json 2>&1 | errordash --tests-summary
-
-# Machine-readable test report (records + summary + incomplete targets)
-cargo test --message-format=json 2>&1 | errordash --tests --format json
 ```
 
 ## Capture once, then query the SAME dash many times with NO rebuild.
@@ -216,10 +282,10 @@ cargo build --message-format=json | errordash
 errordash --dash-id D-017 --code E0308,E0277 --format compact
 
 # 3rd call: same dash, a different filter (per file) + a different format.
-errordash --dash-id D-017 --file model.rs --format summary
+errordash --dash-id D-017 --file model.rs
 
 # 4th call: same dash, workspace-only structured JSON for an agent to parse.
-errordash --dash-id D-017 --workspace-only --level error --format json
+errordash --dash-id D-017 --workspace-only --json-out
 ```
 
 ## For agents
@@ -229,8 +295,8 @@ keeping only errors inside the current workspace.
 
 ```bash
 cargo check --message-format=json 2>/dev/null \
-  | errordash --workspace-only --level error --format json > diagnostics.json
-# parse diagnostics.json (stable schema, see `json` above)
+  | errordash --workspace-only --json-out > diagnostics.json
+# parse diagnostics.json (envelope: top-level `diagnostics` and, for test runs, `tests`)
 ```
 
 Notes when driving errordash programmatically:
@@ -238,10 +304,10 @@ Notes when driving errordash programmatically:
 - **Output is on stdout; hints/warnings on stderr.** Redirect stdout to capture
   results; let stderr flow to the user/logs.
 - **Flags precede the pipe** and follow `errordash`, not `cargo`.
-- **`--format json` is stable** — rely on the documented field names; `locations`
-  appears only when `--dedup` is passed.
+- **`--json-out` is stable** — `{ "diagnostics": {version:2, files, unattributed}, "tests"?: {...} }`; each diagnostic is a `diag`/`span`/`rendered` line, and `locations` appears on deduplicated entries.
 - **Exit code is always `0`** in the current version; do not branch on it. Detect
-  success via the parsed JSON (e.g. empty array = no matching diagnostics).
+  success via the parsed JSON (e.g. no `files` entries and an empty
+  `unattributed` = no matching diagnostics).
 - **Caching:** a clean `cargo check` may produce an empty stream. To guarantee a
   fresh result, force a rebuild (e.g. `touch` a source file or `cargo clean`)
   before piping.
@@ -257,21 +323,22 @@ Understanding two rules explains every combination:
    matching value keeps the diagnostic.
 
 So a query reads like: "keep diagnostics that are (`--code` A **or** B) **and**
-(`--file` X **or** Y) **and** (`--level` error) **and** (`--match` P **or** Q) …".
+(`--file` X **or** Y) **and** match (`--match` P **or** Q) …", with **errors kept
+by default** and warnings included only when `--warnings` is passed.
 
 ```bash
 # AND across types, OR within each type:
 #   code is E0308 OR E0277
 #   AND file is under src/agg OR matches "core"
-#   AND level is error
+#   AND level is error (the default)
 cargo check --message-format=json \
-  | errordash --code E0308,E0277 --file 'src/agg/*.rs' 'core' --level error
+  | errordash --code E0308,E0277 --file 'src/agg/*.rs' 'core'
 ```
 
 Result: only error-level diagnostics whose code is E0308 or E0277 **and** whose
-primary file is under `src/agg/` or contains `core`. If no diagnostic satisfies
-all gates at once, the output is simply empty — that is correct narrowing, not a
-conflict.
+primary file is under `src/agg/` or contains `core` (add `--warnings` to include
+warnings). If no diagnostic satisfies all gates at once, the output is simply
+empty — that is correct narrowing, not a conflict.
 
 ### `--dedup` and `--limit` apply *after* filtering
 

@@ -2,12 +2,16 @@
 
 ## Purpose and intent
 
-Own test-collection mode. When tests run, the harness writes human-readable text
+Own test collection. When tests run, the harness writes human-readable text
 onto the same stream as the compiler's NDJSON diagnostics. `testcollector`
 classifies those human lines, collects one record per executed test, and
 assembles a report. It is the test-mode analog of `model` + `collect`: it turns
 the human text of a mixed stream into test records while the build diagnostics
 continue to flow through `parse`/`collect` unchanged.
+
+Capture always drives this collector alongside the diagnostics. There is no
+test-only mode; the collected report feeds the default tests block and the
+`--json-out` `tests` section.
 
 The module is split by the **data each part operates on**:
 

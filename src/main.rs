@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use errordash::{
-    BuildDiagnostics, FilterConfig, Format, collect_from_reader, resolve_workspace_root,
+    BuildDiagnostics, FilterConfig, Format, LevelSelection, resolve_workspace_root,
     save, load, store_dir_default,
 };
 
@@ -47,9 +47,13 @@ struct Cli {
     #[arg(long = "match-re", num_args = 1..)]
     match_re: Vec<String>,
 
-    /// Keep only these levels (exact; e.g. `error`, `warning`; OR).
-    #[arg(long, num_args = 1..)]
-    level: Vec<String>,
+    /// Also include warnings (errors are shown by default).
+    #[arg(long)]
+    warnings: bool,
+
+    /// Suppress errors (combine with --warnings to show warnings only).
+    #[arg(long)]
+    no_errors: bool,
 
     /// Keep only diagnostics whose primary span is inside the workspace root
     /// (auto-detected; override with --root).
@@ -72,9 +76,17 @@ struct Cli {
     #[arg(long)]
     first: bool,
 
-    /// Output format.
+    /// Output format for the human diagnostic rendering.
     #[arg(long, value_enum, default_value_t = FormatEnum::Rendered)]
     format: FormatEnum,
+
+    /// Emit a single JSON document for all output (diagnostics and tests).
+    #[arg(long)]
+    json_out: bool,
+
+    /// Expand the tests block to per-module and per-target analytics.
+    #[arg(long)]
+    by_module: bool,
 
     /// Strip ANSI color codes from the output.
     #[arg(long)]
@@ -83,16 +95,6 @@ struct Cli {
     /// Capture mode: do NOT store the diagnostics to disk (still prints output).
     #[arg(long)]
     no_store: bool,
-
-    /// Test-reporting mode: read the same stream, collect test records, and print
-    /// the test report (JSON by default).
-    #[arg(long)]
-    tests: bool,
-
-    /// Test-reporting mode: print the human test summary instead of the JSON
-    /// report. Implies --tests.
-    #[arg(long)]
-    tests_summary: bool,
 
     /// Query mode: load a previously stored dash by id instead of reading stdin.
     #[arg(long)]
@@ -108,8 +110,6 @@ enum FormatEnum {
     #[default]
     Rendered,
     Compact,
-    Json,
-    Summary,
 }
 
 impl From<FormatEnum> for Format {
@@ -117,8 +117,6 @@ impl From<FormatEnum> for Format {
         match f {
             FormatEnum::Rendered => Format::Rendered,
             FormatEnum::Compact => Format::Compact,
-            FormatEnum::Json => Format::Json,
-            FormatEnum::Summary => Format::Summary,
         }
     }
 }
@@ -126,45 +124,50 @@ impl From<FormatEnum> for Format {
 fn main() {
     let cli = Cli::parse();
 
-    // Test-reporting mode is its own path: read the same stream, collect test
-    // records alongside diagnostics, and print the report. Everything below
-    // (the diagnostic capture/query path) is untouched when this is off.
-    if cli.tests || cli.tests_summary {
-        run_test_mode(&cli);
-        return;
-    }
-
     // Resolve the store dir up front (used by both modes).
-    let store_dir = cli
-        .store_dir
-        .clone()
-        .unwrap_or_else(store_dir_default);
+    let store_dir = cli.store_dir.clone().unwrap_or_else(store_dir_default);
 
     // Two modes differ only in where `all` (the full, unfiltered pool) comes
-    // from. Everything below (filter → dedup → limit → render) is shared.
-    let mut result: BuildDiagnostics = BuildDiagnostics::default();
-    let (all, query_root): (Vec<errordash::Diagnostic>, Option<PathBuf>) = if let Some(id) = &cli.dash_id {
+    // from. Diagnostics and tests are always collected together from stdin.
+    let mut test_report: Option<errordash::TestReport> = None;
+    let (all, query_root, result): (
+        Vec<errordash::Diagnostic>,
+        Option<PathBuf>,
+        BuildDiagnostics,
+    ) = if let Some(id) = &cli.dash_id {
         // Query mode: load a stored dash, ignore stdin.
         match load(&store_dir, id) {
-            Some(dash) => (dash.diagnostics, dash.root.map(PathBuf::from)),
+            Some(dash) => {
+                let result = BuildDiagnostics::from_pool(&dash.diagnostics);
+                (dash.diagnostics, dash.root.map(PathBuf::from), result)
+            }
             None => {
-                eprintln!("errordash: no dash found for id `{id}` in {}", store_dir.display());
+                eprintln!(
+                    "errordash: no dash found for id `{id}` in {}",
+                    store_dir.display()
+                );
                 return;
             }
         }
     } else {
-        // Capture mode: read NDJSON from stdin.
+        // Capture mode: read NDJSON from stdin, parsing test text alongside it.
         if io::stdin().is_terminal() {
             print_usage();
             return;
         }
 
-        result = collect_from_reader(io::stdin().lock());
+        let collected = errordash::collect_run_from_reader(io::stdin().lock());
+        let result = collected.diagnostics;
 
-        // Input sanity hints (best-effort).
         if result.is_empty_input() || result.looks_like_non_json_input() {
             hint(&result);
-            // still print whatever the chosen format yields (likely empty).
+        }
+
+        if !collected.tests.records().is_empty() {
+            test_report = Some(errordash::TestReport::from_records(
+                collected.tests.records().to_vec(),
+                collected.tests.incomplete_targets().to_vec(),
+            ));
         }
 
         // Combine errors + warnings into one pool to filter uniformly.
@@ -173,7 +176,7 @@ fn main() {
         all.extend(result.warnings.clone());
 
         // Persist the FULL pool (best-effort; never abort if storage is
-        // unavailable). Skipping an empty capture avoids writing useless dashes.
+        // unavailable). Skipping an empty capture avoids useless dashes.
         if !cli.no_store && !all.is_empty() {
             match save(&store_dir, &all, resolve_workspace_root(None).as_deref()) {
                 Some(dash_id) => {
@@ -190,14 +193,20 @@ fn main() {
             }
         }
 
-        (all, resolve_workspace_root(None))
+        (all, resolve_workspace_root(None), result)
     };
 
     // Translate the CLI flags into a filter configuration.
     let cfg = build_filter_config(&cli, &query_root);
 
-    // Run the shared filter → dedup → limit → render pipeline (also exported by
-    // the library, so arx reuses identical behavior).
+    // JSON output covers diagnostics and tests in one document; otherwise the
+    // chosen human format renders the diagnostics.
+    let format = if cli.json_out {
+        errordash::Format::Json
+    } else {
+        cli.format.into()
+    };
+
     let input_count = all.len();
     let out = errordash::run(
         all,
@@ -205,8 +214,7 @@ fn main() {
         cli.dedup,
         cli.limit,
         cli.first,
-        &result,
-        cli.format.into(),
+        format,
         cli.no_ansi,
     );
 
@@ -218,37 +226,40 @@ fn main() {
         );
     }
 
-    let stdout = io::stdout();
-    let mut writer = stdout.lock();
-    let _ = writer.write_all(out.text.as_bytes());
-    let _ = writer.flush();
-}
-
-/// Test-reporting mode: collect the mixed stream and render the shared report.
-///
-/// Delegates to the library entry point `errordash::run_test_mode`, so the CLI
-/// and a library caller produce byte-identical output for the same input.
-fn run_test_mode(cli: &Cli) {
-    if io::stdin().is_terminal() {
-        print_usage();
-        return;
-    }
-
-    let cfg = build_filter_config(cli, &None);
-    let text = errordash::run_test_mode(
-        io::stdin().lock(),
-        &cfg,
-        cli.limit,
-        cli.first,
-        cli.tests_summary,
-        cli.no_ansi,
-    );
+    let text = if cli.json_out {
+        errordash::render_json_output(
+            &out.text,
+            test_report.as_ref(),
+            cli.by_module,
+            cli.no_ansi,
+        )
+    } else {
+        let mut text = out.text;
+        // Human formats: if there is nothing to render (e.g. 0 errors, warnings
+        // hidden), still report the totals so a clean run is not silent.
+        if text.trim().is_empty() {
+            text = errordash::render_status_line(&result, cli.warnings);
+        }
+        if let Some(report) = &test_report {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push('\n');
+            text.push_str(&errordash::render_tests_summary(
+                report,
+                cli.by_module,
+                cli.no_ansi,
+            ));
+        }
+        text
+    };
 
     let stdout = io::stdout();
     let mut writer = stdout.lock();
     let _ = writer.write_all(text.as_bytes());
     let _ = writer.flush();
 }
+
 
 /// Translate the filter-relevant CLI flags into a [`FilterConfig`].
 ///
@@ -270,7 +281,10 @@ fn build_filter_config(cli: &Cli, query_root: &Option<PathBuf>) -> FilterConfig 
             }
         }
     }
-    cfg.levels = cli.level.clone();
+    cfg.levels = LevelSelection {
+        errors: !cli.no_errors,
+        warnings: cli.warnings,
+    };
     if cli.workspace_only {
         // Prefer an explicit --root, then the dash's captured root (so queries
         // re-filter against the original build root), then live detection.

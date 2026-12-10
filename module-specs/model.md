@@ -23,12 +23,40 @@ arrived as a raw `rustc` object or wrapped in a cargo envelope.
 - A `Diagnostic` exposes: `level`, `message`, `code`, `primary_span`, `rendered`.
 - `is_error` is true for level `error` and for the internal-compiler-error level;
   `is_warning` is true only for level `warning`.
-- `to_json` produces the stable normalized object (`level`, `message`, `code`,
-  `file`, `line`, `column`, `rendered`), with `null` for absent values.
+- `to_json` produces a flat per-diagnostic object for convenience; it is **not**
+  the wire schema.
 - Normalization keeps the **first** span with `is_primary == true`; an empty code
   string is normalized to `None`.
 - Deduplication groups diagnostics that share `(code, message, level, primary
   file)` and merges their distinct primary spans into `locations`.
+- **Serialized JSON (version 2).** Diagnostics are serialized **grouped by
+  primary file** to avoid repeating the path and span keys on every entry; the
+  in-memory `Diagnostic` is unchanged and the grouped form is produced by
+  `grouped`:
+
+  ```json
+  {
+    "version": 2,
+    "files": [
+      {
+        "file": "src/main.rs",
+        "diagnostics": [
+          { "diag": ["error", "E0308", "mismatched types"], "span": [3, 5, 3, 9], "rendered": "…" }
+        ]
+      }
+    ],
+    "unattributed": [
+      { "diag": ["error", null, "internal compiler error"], "span": null, "rendered": "…" }
+    ]
+  }
+  ```
+
+  `diag` is the positional tuple `[level, code-or-null, message]`; `span` is
+  `[line_start, column_start, line_end, column_end]` or `null`; `rendered` is the
+  compiler block, kept for error context; `unattributed` holds diagnostics without
+  a primary span; a deduplicated entry may add `locations` (span tuples, all under
+  the group's file). The outer object is pretty-printed; each diagnostic stays on
+  one line so the tuples remain readable.
 
 ## Rules and invariants
 
@@ -39,25 +67,19 @@ arrived as a raw `rustc` object or wrapped in a cargo envelope.
 - Deduplication identity includes the primary file, so identical messages in
   different files stay distinct.
 - A repeated identical span is not added twice to a deduplicated entry.
+- The build model (`Diagnostic`) and the test model (`TestRecord`) are two
+  separate currencies; the test model lives in `testcollector`, and both use a raw
+  string for status/level (never a closed enum). See
+  [testcollector.md](testcollector.md).
 
 ## Behavioral edge cases
 
 - A diagnostic with no primary span is valid and normalizes with
-  `primary_span == None`; its JSON `file/line/column` are `null`.
+  `primary_span == None`; its JSON `span` is `null`.
 - A top-level diagnostic (e.g. a note) normalizes the same way; level-based
   selection happens in `collect`, not here.
 - Deduplicated output order is **not guaranteed** (the grouping structure does
   not preserve input order); callers must not rely on order across a dedup pass.
-
-## Test reporting
-
-The test-reporting model (a test record, its status, the target it ran under,
-and the assembled report) lives in `testcollector`, not here, so this module stays
-focused on build diagnostics. The two models are the two currencies the tool
-carries: a normalized `Diagnostic` for build output and a `TestRecord` for test
-execution. They share one convention — the status/level is a raw string, never a
-closed enum, so an unknown value still parses. See
-[testcollector.md](testcollector.md).
 
 ## Child modules
 

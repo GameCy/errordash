@@ -24,21 +24,30 @@ A library holds the logic and a thin binary provides the CLI.
 
 - The normalized diagnostic from `model` is the shared currency between `parse`,
   `collect`, `filter`, `fmt`, and `store`; no module re-derives its own shape.
+- The serialized diagnostic JSON (both `--format json` and the dash) is grouped
+  by primary file with inline `diag`/`span` tuples; `unattributed` holds spanless
+  diagnostics and `rendered` is retained for context (see [model.md](model.md)).
 - The test record from `testcollector` is the test-mode analog of the normalized
   diagnostic: `testcollector` presents records, `filter` selects them, `fmt`
-  renders the report, and `pipeline` sequences the test-mode stages. The
-  JSON/text discrimination and target attribution live in exactly one place
-  (`testcollector`).
-- There is exactly one input read loop: `stream::drive`. `collect` and the
-  test-mode entry both delegate to it, so the diagnostic and test paths cannot
-  drift; `drive` finishes every consumer at end-of-stream.
+  renders the report. The JSON/text discrimination and target attribution live
+  in exactly one place (`testcollector`).
+- There is exactly one input read loop: `stream::drive`. Diagnostics-only
+  collection and combined diagnostics+tests collection both delegate to it, so
+  the two paths cannot drift; `drive` finishes every consumer at end-of-stream.
 - Parsing is tolerant and line-oriented; collection never aborts on bad input.
 - Filtering uses AND across filter types and OR within a type; file/workspace
   filters require a primary span (diagnostics) or a failure `file` (records).
-- The `pipeline` owns stage ordering for both the diagnostic path (filter →
-  truncate → dedup → render) and the test path (classify → collect → filter →
-  truncate → report → render), plus the single-call capture helper and the
-  shared test-mode entry, so the library and binary cannot diverge.
+- Noise reduction is the default: the level selection keeps **errors only** and
+  hides warnings unless `--warnings` is given (`--no-errors` hides errors). The
+  rule lives in `filter`, applies to all formats and dash queries, and affects
+  only the **output** — the stored dash always keeps the full errors+warnings pool.
+- The `pipeline` owns diagnostic stage ordering (filter → truncate → dedup →
+  render) and the single-call capture helper; test collection shares the one
+  input pass but renders separately, so the library and binary cannot diverge.
+- There is no `summary` format. Default human output reports a diagnostics totals
+  line when nothing renders, and a tests block (totals by default, `--by-module`
+  for analytics) when tests were parsed. `--json-out` wraps diagnostics + tests in
+  one document.
 - Storage is best-effort and lives under `target`, so dashes are disposable;
   test results are never persisted.
 

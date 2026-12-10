@@ -10,14 +10,14 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::model::Diagnostic;
 
 /// The on-disk representation of a captured dash.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct DashStore {
-    /// Schema version (currently `1`).
+    /// Schema version (currently `2`; version `1` dashes still load).
     pub version: u32,
     /// The dash id, e.g. `"D-017"`.
     pub id: String,
@@ -36,7 +36,7 @@ pub struct DashStore {
 }
 
 /// Per-dash diagnostic counts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct DashStats {
     pub errors: usize,
     pub warnings: usize,
@@ -49,7 +49,7 @@ impl DashStore {
         let errors = diagnostics.iter().filter(|d| d.is_error()).count();
         let warnings = diagnostics.iter().filter(|d| d.is_warning()).count();
         DashStore {
-            version: 1,
+            version: 2,
             id,
             created_at: now_unix().to_string(),
             root: root.map(|p| p.to_string_lossy().to_string()),
@@ -61,6 +61,75 @@ impl DashStore {
             },
             diagnostics: diagnostics.to_vec(),
         }
+    }
+
+    /// Serialize the dash: a header followed by the grouped-by-file diagnostic
+    /// body (the same shape as `--format json`).
+    pub fn to_pretty_json(&self) -> String {
+        let grouped = crate::grouped::Grouped::from_diagnostics(&self.diagnostics, false);
+        let root = match &self.root {
+            Some(r) => json!(r),
+            None => Value::Null,
+        };
+        let stats = json!({
+            "errors": self.stats.errors,
+            "warnings": self.stats.warnings,
+            "total": self.stats.total,
+        });
+        grouped.to_pretty_json(&[
+            ("version", json!(self.version)),
+            ("id", json!(self.id)),
+            ("created_at", json!(self.created_at)),
+            ("root", root),
+            ("source", json!(self.source)),
+            ("stats", stats),
+        ])
+    }
+
+    /// Parse a dash from disk. Version `1` (flat `diagnostics` array) and
+    /// version `2` (grouped `files`/`unattributed`) are both accepted.
+    pub fn from_json_str(text: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let version = value.get("version").and_then(Value::as_u64).unwrap_or(1) as u32;
+
+        let diagnostics = if version >= 2 {
+            crate::grouped::from_grouped_value(&value)?
+        } else {
+            serde_json::from_value::<Vec<Diagnostic>>(value.get("diagnostics")?.clone()).ok()?
+        };
+
+        let stats = match value.get("stats") {
+            Some(s) => DashStats {
+                errors: s.get("errors").and_then(Value::as_u64).unwrap_or(0) as usize,
+                warnings: s.get("warnings").and_then(Value::as_u64).unwrap_or(0) as usize,
+                total: s
+                    .get("total")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(diagnostics.len() as u64) as usize,
+            },
+            None => DashStats {
+                errors: diagnostics.iter().filter(|d| d.is_error()).count(),
+                warnings: diagnostics.iter().filter(|d| d.is_warning()).count(),
+                total: diagnostics.len(),
+            },
+        };
+
+        Some(DashStore {
+            version,
+            id: value.get("id")?.as_str()?.to_string(),
+            created_at: value.get("created_at")?.as_str()?.to_string(),
+            root: value
+                .get("root")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string()),
+            source: value
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("stdin")
+                .to_string(),
+            stats,
+            diagnostics,
+        })
     }
 }
 
@@ -146,7 +215,7 @@ pub fn save(store_dir: &Path, diagnostics: &[Diagnostic], root: Option<&Path>) -
     let id = next_id(store_dir);
     let store = DashStore::new(id.clone(), diagnostics, root);
     let path = store_dir.join(id_to_filename(&id));
-    let serialized = serde_json::to_string_pretty(&store).ok()?;
+    let serialized = store.to_pretty_json();
     if std::fs::write(&path, serialized).is_ok() {
         Some(id)
     } else {
@@ -174,7 +243,7 @@ pub fn save_as(
     }
     let store = DashStore::new(id.to_string(), diagnostics, root);
     let path = store_dir.join(id_to_filename(id));
-    let serialized = serde_json::to_string_pretty(&store).ok()?;
+    let serialized = store.to_pretty_json();
     if std::fs::write(&path, serialized).is_ok() {
         Some(())
     } else {
@@ -187,7 +256,7 @@ pub fn save_as(
 pub fn load(store_dir: &Path, id: &str) -> Option<DashStore> {
     let path = store_dir.join(id_to_filename(id));
     let content = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
+    DashStore::from_json_str(&content)
 }
 
 /// Extract the numeric suffix from a `store-NNN.json` filename.
@@ -315,5 +384,87 @@ mod tests {
         // We can't assert an exact path, but it must end in target/.errordash.
         let d = store_dir_default();
         assert!(d.ends_with("target/.errordash"));
+    }
+
+    #[test]
+    fn dash_file_is_grouped_v2() {
+        let dir = std::env::temp_dir().join("errordash-store-test-grouped");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let diags = vec![
+            diag("error", Some("E0308"), "src/a.rs"),
+            diag("warning", None, "src/a.rs"),
+            diag("error", Some("E0432"), "src/b.rs"),
+        ];
+        let id = save(&dir, &diags, Some(Path::new("/ws"))).expect("save");
+        let text = std::fs::read_to_string(dir.join(id_to_filename(&id))).expect("read");
+        let v: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(v["version"], 2);
+        assert!(v.get("files").is_some());
+        assert!(v.get("diagnostics").is_none(), "v1 flat array must be gone");
+        let files = v["files"].as_array().expect("files");
+        let a = files
+            .iter()
+            .find(|f| f["file"] == "src/a.rs")
+            .expect("group for src/a.rs");
+        assert_eq!(a["diagnostics"].as_array().unwrap().len(), 2);
+        let first = &a["diagnostics"][0];
+        assert_eq!(first["diag"][0], "error");
+        assert_eq!(first["diag"][1], "E0308");
+        assert_eq!(first["span"], serde_json::json!([1, 1, 1, 2]));
+        assert_eq!(first["rendered"], "boom");
+    }
+
+    #[test]
+    fn loads_v1_flat_dash() {
+        let dir = std::env::temp_dir().join("errordash-store-test-v1");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let v1 = r#"{
+  "version": 1,
+  "id": "D-001",
+  "created_at": "0",
+  "root": null,
+  "source": "stdin",
+  "stats": { "errors": 1, "warnings": 0, "total": 1 },
+  "diagnostics": [
+    {
+      "level": "error",
+      "message": "m",
+      "code": "E0308",
+      "primary_span": { "file_name": "src/a.rs", "line_start": 1, "line_end": 1, "column_start": 1, "column_end": 2 },
+      "rendered": "boom"
+    }
+  ]
+}"#;
+        std::fs::write(dir.join("store-001.json"), v1).expect("write");
+        let dash = load(&dir, "D-001").expect("load v1");
+        assert_eq!(dash.version, 1);
+        assert_eq!(dash.diagnostics.len(), 1);
+        assert_eq!(dash.diagnostics[0].code.as_deref(), Some("E0308"));
+        assert_eq!(dash.stats.errors, 1);
+    }
+
+    #[test]
+    fn spanless_diagnostic_round_trips_via_unattributed() {
+        let dir = std::env::temp_dir().join("errordash-store-test-unattributed");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let d = Diagnostic {
+            level: "error".to_string(),
+            message: "internal compiler error".to_string(),
+            code: None,
+            primary_span: None,
+            rendered: Some("ice\n".to_string()),
+        };
+        let id = save(&dir, &[d], None).expect("save");
+        let text = std::fs::read_to_string(dir.join(id_to_filename(&id))).expect("read");
+        let v: Value = serde_json::from_str(&text).expect("json");
+        assert!(v["files"].as_array().unwrap().is_empty());
+        assert_eq!(v["unattributed"].as_array().unwrap().len(), 1);
+        let dash = load(&dir, &id).expect("load");
+        assert_eq!(dash.diagnostics.len(), 1);
+        assert!(dash.diagnostics[0].primary_span.is_none());
+        assert_eq!(dash.diagnostics[0].message, "internal compiler error");
     }
 }

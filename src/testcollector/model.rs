@@ -249,11 +249,23 @@ impl TestReport {
             && !self.tests.iter().any(|t| t.status.is_failed())
     }
 
-    /// The stable JSON report object.
+    /// The stable JSON report object (full summary).
     pub fn to_json(&self) -> Value {
+        self.to_json_with(true)
+    }
+
+    /// JSON report object. When `by_module` is false, the summary carries only
+    /// `totals` (no `by_module`/`by_target` analytics).
+    pub fn to_json_with(&self, by_module: bool) -> Value {
+        let summary = self.summary();
+        let summary_json = if by_module {
+            summary.to_json()
+        } else {
+            json!({ "totals": summary.totals.to_json() })
+        };
         json!({
             "tests": self.tests.iter().map(TestRecord::to_json).collect::<Vec<_>>(),
-            "summary": self.summary().to_json(),
+            "summary": summary_json,
             "incomplete_targets": self.incomplete_targets,
             "success": self.success(),
         })

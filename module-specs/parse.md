@@ -32,6 +32,10 @@ it cannot make sense of becomes an "unrecognized" outcome rather than an error.
   `manifest_path`. An already-absolute `file_name` is left unchanged; a relative
   one is anchored to the member crate.
 - `parse_line` returns `Some` only for the diagnostic outcome.
+- `parse` is diagnostic-only and never classifies test-harness text. During test
+  collection the [`stream`](stream.md) router offers each line to `classify_line`
+  first; a recognized compiler/cargo envelope is build output, and only an
+  *unrecognized* line is then offered to `testcollector`'s harness classifier.
 
 ## Rules and invariants
 
@@ -42,6 +46,8 @@ it cannot make sense of becomes an "unrecognized" outcome rather than an error.
 - Parsing is line-oriented: each line is an independent JSON value, never a
   stream-level deserialize.
 - Unknown fields and novel level strings must not break classification.
+- The test path is one-directional and never re-enters `parse`; harness shapes
+  are owned by [testcollector.md](testcollector.md).
 
 ## Behavioral edge cases
 
@@ -52,17 +58,6 @@ it cannot make sense of becomes an "unrecognized" outcome rather than an error.
 - Raw rustc relative paths are preserved verbatim (root anchoring, if any, is a
   filtering concern, not a parsing one).
 - A diagnostic with an unfamiliar level still parses and normalizes.
-
-## Test reporting
-
-`parse` stays diagnostic-only. In test-reporting mode the JSON/text
-discrimination is automatic and one-directional: the [`stream`](stream.md) router
-first offers a line to this module's `classify_line`; a recognized compiler/cargo
-envelope (diagnostic or known-non-diagnostic) is build output, and a line that
-`classify_line` calls unrecognized is then offered to `testcollector`'s
-human-harness classifier. A line that parses as neither an envelope nor a known
-harness shape is skipped, never fatal. The harness shapes are owned by
-[testcollector.md](testcollector.md).
 
 ## Child modules
 

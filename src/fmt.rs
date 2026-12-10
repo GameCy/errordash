@@ -1,15 +1,14 @@
 //! Output formatting for filtered diagnostics.
 //!
-//! Four formats (plus `--no-ansi`):
+//! Formats (plus `--no-ansi`):
 //! - `rendered` — verbatim `rendered` blocks.
 //! - `compact`  — one line per diagnostic.
-//! - `json`     — stable normalized JSON array.
-//! - `summary`  — counts + code histogram + per-file counts.
-
-use std::collections::BTreeMap;
+//! - `json`     — grouped-by-file JSON object (library/`--json-out`).
+//!
+//! `summary` was removed; the default output reports a diagnostics totals line
+//! when there is nothing rendered, and the tests totals block separately.
 
 use strip_ansi_escapes::strip_str;
-use serde_json::json;
 
 use crate::collect::BuildDiagnostics;
 use crate::model::{DedupedDiagnostic, Diagnostic};
@@ -22,21 +21,14 @@ pub enum Format {
     Rendered,
     Compact,
     Json,
-    Summary,
 }
 
 /// Render the final output for the filtered (and optionally deduped) result.
-pub fn render(
-    results: &[DedupedDiagnostic],
-    summary: &BuildDiagnostics,
-    format: Format,
-    no_ansi: bool,
-) -> String {
+pub fn render(results: &[DedupedDiagnostic], format: Format, no_ansi: bool) -> String {
     let body = match format {
         Format::Rendered => render_rendered(results),
         Format::Compact => render_compact(results),
-        Format::Json => render_json(results),
-        Format::Summary => render_summary(results, summary),
+        Format::Json => render_json(results, no_ansi),
     };
 
     if no_ansi {
@@ -51,13 +43,14 @@ pub fn strip_ansi(s: &str) -> String {
     strip_str(s)
 }
 
-/// Render a test report: the stable JSON object by default, or the human
-/// `--tests-summary` when `human` is set. `no_ansi` strips escape codes.
-pub(crate) fn render_test_report(report: &TestReport, human: bool, no_ansi: bool) -> String {
-    let body = if human {
-        render_tests_summary(report)
+/// Render the human tests summary. By default it is a single totals line; with
+/// `by_module` it expands to per-module and per-target counts. `no_ansi` strips
+/// escape codes.
+pub fn render_tests_summary(report: &TestReport, by_module: bool, no_ansi: bool) -> String {
+    let body = if by_module {
+        render_tests_by_module(report)
     } else {
-        serde_json::to_string_pretty(&report.to_json()).unwrap_or_default()
+        render_tests_totals(report)
     };
     if no_ansi {
         strip_str(&body)
@@ -66,9 +59,25 @@ pub(crate) fn render_test_report(report: &TestReport, human: bool, no_ansi: bool
     }
 }
 
-/// The human `--tests-summary`: a row per module and per target with their
+/// Default human tests block: one totals line (plus incomplete targets).
+fn render_tests_totals(report: &TestReport) -> String {
+    let t = report.summary().totals;
+    let mut out = format!(
+        "errordash tests: {} passed, {} failed, {} ignored, {} measured\n",
+        t.passed, t.failed, t.ignored, t.measured
+    );
+    if !report.incomplete_targets.is_empty() {
+        out.push_str(&format!(
+            "incomplete targets: {}\n",
+            report.incomplete_targets.join(", ")
+        ));
+    }
+    out
+}
+
+/// Expanded human tests block: a row per module and per target with their
 /// counts, plus grand totals only when more than one module is listed.
-fn render_tests_summary(report: &TestReport) -> String {
+fn render_tests_by_module(report: &TestReport) -> String {
     let summary = report.summary();
     let mut out = String::new();
     out.push_str("errordash tests summary\n");
@@ -117,6 +126,26 @@ fn count_row(name: &str, c: &Counts) -> String {
     format!(
         "  {:<24} passed {}, failed {}, ignored {}, measured {}\n",
         name, c.passed, c.failed, c.ignored, c.measured
+    )
+}
+
+/// One-line totals status for human output when there is nothing to render
+/// (e.g. a clean run with warnings hidden). Counts come from the total pool.
+pub fn render_status_line(summary: &BuildDiagnostics, warnings_shown: bool) -> String {
+    let hidden = if !warnings_shown && !summary.warnings.is_empty() {
+        format!(
+            " - {} warning(s) hidden; pass --warnings",
+            summary.warnings.len()
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "errordash: {} error(s), {} warning(s) ({} lines skipped){}\n",
+        summary.errors.len(),
+        summary.warnings.len(),
+        summary.skipped_lines,
+        hidden,
     )
 }
 
@@ -174,80 +203,52 @@ fn render_rendered(results: &[DedupedDiagnostic]) -> String {
     out
 }
 
-fn render_json(results: &[DedupedDiagnostic]) -> String {
-    let arr: Vec<serde_json::Value> = results
-        .iter()
-        .map(|r| {
-            let mut v = r.diagnostic.to_json();
-            if r.locations.len() > 1 {
-                let locs: Vec<serde_json::Value> = r
-                    .locations
-                    .iter()
-                    .map(|s| {
-                        json!({
-                            "file": s.file_name,
-                            "line": s.line_start,
-                            "column": s.column_start,
-                        })
-                    })
-                    .collect();
-                v.as_object_mut()
-                    .unwrap()
-                    .insert("locations".to_string(), serde_json::Value::Array(locs));
-            }
-            v
-        })
-        .collect();
-    serde_json::to_string_pretty(&serde_json::Value::Array(arr)).unwrap_or_default()
+fn render_json(results: &[DedupedDiagnostic], no_ansi: bool) -> String {
+    let grouped = crate::grouped::Grouped::from_deduped(results, no_ansi);
+    grouped.to_pretty_json(&[("version", serde_json::json!(2))])
 }
 
-fn render_summary(results: &[DedupedDiagnostic], summary: &BuildDiagnostics) -> String {
+/// Render the `--json-out` envelope for all output:
+/// `{ "diagnostics": {grouped}, "tests": {report}? }`. The diagnostics JSON is
+/// embedded verbatim (keeping its inline tuples); the tests report is pretty.
+pub fn render_json_output(
+    diagnostics_json: &str,
+    tests: Option<&TestReport>,
+    by_module: bool,
+    no_ansi: bool,
+) -> String {
+    let mut out = String::from("{\n  \"diagnostics\": ");
+    out.push_str(&indent_block(diagnostics_json.trim_end(), 2));
+
+    if let Some(report) = tests {
+        let tests_json = serde_json::to_string_pretty(&report.to_json_with(by_module))
+            .unwrap_or_else(|_| "null".to_string());
+        out.push_str(",\n  \"tests\": ");
+        out.push_str(&indent_block(&tests_json, 2));
+    }
+
+    out.push_str("\n}\n");
+    if no_ansi {
+        strip_str(&out)
+    } else {
+        out
+    }
+}
+
+/// Indent every line but the first by `spaces`, for embedding a JSON block after
+/// a key (`"key": <block>`).
+fn indent_block(s: &str, spaces: usize) -> String {
+    let pad = " ".repeat(spaces);
+    let mut lines = s.lines();
     let mut out = String::new();
-
-    // Counts are derived from the *same* (filtered, deduped) `results` slice that
-    // feeds the histograms below, so the header always matches what is shown.
-    let mut errors = 0;
-    let mut warnings = 0;
-    for r in results {
-        if r.diagnostic.is_error() {
-            errors += 1;
-        } else if r.diagnostic.is_warning() {
-            warnings += 1;
-        }
+    if let Some(first) = lines.next() {
+        out.push_str(first);
     }
-
-    out.push_str(&format!(
-        "errordash summary: {} error(s), {} warning(s) ({} lines skipped)\n",
-        errors,
-        warnings,
-        summary.skipped_lines,
-    ));
-
-    // Code histogram (across the filtered, deduped results).
-    let mut by_code: BTreeMap<String, usize> = BTreeMap::new();
-    let mut by_file: BTreeMap<String, usize> = BTreeMap::new();
-    for r in results {
-        let code = r
-            .diagnostic
-            .code
-            .clone()
-            .unwrap_or_else(|| "<none>".to_string());
-        *by_code.entry(code).or_insert(0) += 1;
-        if let Some(s) = &r.diagnostic.primary_span {
-            *by_file.entry(s.file_name.clone()).or_insert(0) += 1;
-        }
+    for line in lines {
+        out.push('\n');
+        out.push_str(&pad);
+        out.push_str(line);
     }
-
-    out.push_str("\nby code:\n");
-    for (code, n) in by_code.iter() {
-        out.push_str(&format!("  {:>4}  {}\n", n, code));
-    }
-
-    out.push_str("\nby file:\n");
-    for (file, n) in by_file.iter() {
-        out.push_str(&format!("  {:>4}  {}\n", n, file));
-    }
-
     out
 }
 
@@ -307,14 +308,17 @@ mod tests {
     #[test]
     fn json_has_locations_array() {
         let r = deduped_two();
-        let out = render_json(&r);
-        assert!(out.contains("locations"));
-        assert!(out.contains("src/b.rs"));
+        let out = render_json(&r, false);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        let entries = v["files"][0]["diagnostics"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].get("locations").is_some());
+        assert!(entries[0].get("rendered").is_some());
     }
 
     #[test]
-    fn summary_counts() {
-        let ds = vec![mk("E0308", "src/a.rs", "x"), mk("E0308", "src/a.rs", "y")];
+    fn json_groups_by_file_with_inline_tuples() {
+        let ds = vec![mk("E0308", "src/a.rs", "x"), mk("E0277", "src/a.rs", "y"), mk("E0599", "src/b.rs", "z")];
         let dd: Vec<DedupedDiagnostic> = ds
             .into_iter()
             .map(|d| DedupedDiagnostic {
@@ -322,84 +326,106 @@ mod tests {
                 locations: vec![],
             })
             .collect();
-        let summary = BuildDiagnostics {
-            errors: vec![mk("E0308", "src/a.rs", "x"), mk("E0308", "src/a.rs", "y")],
-            warnings: vec![],
-            skipped_lines: 0,
-            total_lines: 2,
-            recognized_lines: 2,
-        };
-        let out = render_summary(&dd, &summary);
-        assert!(out.contains("2 error(s)"));
-        assert!(out.contains("by code:"));
-        assert!(out.contains("E0308"));
-        assert!(out.contains("src/a.rs"));
+        let out = render_json(&dd, false);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        assert_eq!(v["version"], 2);
+        let files = v["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2, "one group per file:\n{out}");
+        assert_eq!(files[0]["file"], "src/a.rs");
+        assert_eq!(files[0]["diagnostics"].as_array().unwrap().len(), 2);
+        assert_eq!(files[1]["file"], "src/b.rs");
+        // Tuple shape: [level, code, message] and [l1,c1,l2,c2].
+        let first = &files[0]["diagnostics"][0];
+        assert_eq!(first["diag"][0], "error");
+        assert_eq!(first["diag"][1], "E0308");
+        assert_eq!(first["span"], serde_json::json!([3, 5, 3, 6]));
+        // Inline: tuples on one line (pretty outer).
+        assert!(out.contains("\"diag\": [\"error\", \"E0308\", \"x\"]"));
+        assert!(!out.contains("\n          \"error\""));
     }
 
     #[test]
-    fn summary_counts_match_histogram_after_filter() {
-        // BUG-2: the header counts must equal the histograms built from the same
-        // (post-filter) results slice — no "3 errors" next to an empty histogram.
-        let ds = vec![
-            mk("E0308", "src/a.rs", "x"),
-            mk("E0308", "src/a.rs", "y"),
-            mk("E0277", "src/b.rs", "z"),
-            mk("E0599", "src/c.rs", "w"),
-        ];
-        let dd: Vec<DedupedDiagnostic> = ds
-            .into_iter()
-            .map(|d| DedupedDiagnostic {
-                diagnostic: d,
-                locations: vec![],
-            })
-            .collect();
-        // Pre-filter totals (4 errors) deliberately differ from the filtered run
-        // (1 error kept) to prove the summary header tracks the results, not the
-        // raw collection totals.
-        let summary = BuildDiagnostics {
-            errors: vec![
-                mk("E0308", "src/a.rs", "x"),
-                mk("E0308", "src/a.rs", "y"),
-                mk("E0277", "src/b.rs", "z"),
-                mk("E0599", "src/c.rs", "w"),
-            ],
-            warnings: vec![],
-            skipped_lines: 0,
-            total_lines: 4,
-            recognized_lines: 4,
+    fn json_puts_spanless_diagnostics_in_unattributed() {
+        let d = Diagnostic {
+            level: "error".into(),
+            message: "internal compiler error".into(),
+            code: None,
+            primary_span: None,
+            rendered: Some("ice\n".into()),
         };
-        // Keep only E0308 -> 2 results.
-        let kept: Vec<DedupedDiagnostic> = dd
-            .into_iter()
-            .filter(|r| r.diagnostic.code.as_deref() == Some("E0308"))
-            .collect();
-        let out = render_summary(&kept, &summary);
-        assert!(out.contains("2 error(s)"), "header must reflect filtered count, got:\n{out}");
-        // Histogram must also show E0308 with a count of 2 (matching the header).
-        assert!(
-            out.contains("     2  E0308"),
-            "code histogram must match header, got:\n{out}"
-        );
-        assert!(out.contains("src/a.rs"));
+        let dd = vec![DedupedDiagnostic { diagnostic: d, locations: vec![] }];
+        let out = render_json(&dd, false);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        assert!(v["files"].as_array().unwrap().is_empty());
+        let un = v["unattributed"].as_array().unwrap();
+        assert_eq!(un.len(), 1);
+        assert_eq!(un[0]["span"], serde_json::Value::Null);
+        assert_eq!(un[0]["diag"][1], serde_json::Value::Null);
     }
 
     #[test]
-    fn summary_empty_when_filter_drops_all() {
-        // A filter that drops everything must yield a consistent empty summary.
-        let dd: Vec<DedupedDiagnostic> = vec![];
+    fn status_line_reports_totals_from_pool() {
+        // Totals come from the collected pool, not the filtered/displayed slice.
         let summary = BuildDiagnostics {
-            errors: vec![mk("E0308", "src/a.rs", "x")],
-            warnings: vec![],
+            errors: vec![mk("E0308", "src/a.rs", "x"), mk("E0277", "src/b.rs", "z")],
+            warnings: vec![mk("W", "src/c.rs", "w")],
+            skipped_lines: 4,
+            total_lines: 6,
+            recognized_lines: 3,
+        };
+        let out = render_status_line(&summary, false);
+        assert!(out.contains("2 error(s)"), "got:\n{out}");
+        assert!(out.contains("1 warning(s)"), "got:\n{out}");
+        assert!(out.contains("4 lines skipped"), "got:\n{out}");
+        assert!(out.contains("hidden"), "expected hidden-warnings hint:\n{out}");
+    }
+
+    #[test]
+    fn status_line_hides_warnings_hint_when_shown() {
+        let summary = BuildDiagnostics {
+            errors: vec![],
+            warnings: vec![mk("W", "src/c.rs", "w")],
             skipped_lines: 0,
             total_lines: 1,
             recognized_lines: 1,
         };
-        let out = render_summary(&dd, &summary);
-        assert!(out.contains("0 error(s)"));
-        assert!(out.contains("0 warning(s)"));
-        // No histogram rows (other than the headers).
-        assert!(!out.contains("src/a.rs"));
-        assert!(!out.contains("E0308"));
+        let out = render_status_line(&summary, true);
+        assert!(!out.contains("hidden"), "no hint when warnings shown:\n{out}");
+    }
+
+    #[test]
+    fn json_output_envelope_wraps_diagnostics_and_tests() {
+        let dd = vec![DedupedDiagnostic {
+            diagnostic: mk("E0308", "src/a.rs", "boom"),
+            locations: vec![],
+        }];
+        let diag_json = render_json(&dd, false);
+        let report = test_report_two_modules();
+
+        // Without --by-module: tests summary carries totals only.
+        let out = render_json_output(&diag_json, Some(&report), false, false);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        assert!(v["diagnostics"]["files"].is_array());
+        assert_eq!(v["tests"]["summary"]["totals"]["failed"], 1);
+        assert!(v["tests"]["summary"].get("by_module").is_none());
+
+        // With --by-module: per-module analytics included.
+        let out = render_json_output(&diag_json, Some(&report), true, false);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        assert!(v["tests"]["summary"]["by_module"].is_array());
+        assert!(v["tests"]["summary"]["by_target"].is_array());
+    }
+
+    #[test]
+    fn json_output_omits_tests_when_none() {
+        let dd = vec![DedupedDiagnostic {
+            diagnostic: mk("E0308", "src/a.rs", "boom"),
+            locations: vec![],
+        }];
+        let out = render_json_output(&render_json(&dd, false), None, false, false);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        assert!(v.get("tests").is_none());
+        assert!(v["diagnostics"]["files"].is_array());
     }
 
     #[test]
@@ -415,7 +441,7 @@ mod tests {
             diagnostic: d,
             locations: vec![],
         }];
-        let out = render(&dd, &BuildDiagnostics::default(), Format::Rendered, true);
+        let out = render(&dd, Format::Rendered, true);
         assert!(!out.contains('\u{1b}'));
         assert!(out.contains("red"));
     }
@@ -433,24 +459,28 @@ mod tests {
     }
 
     #[test]
-    fn tests_summary_names_modules_and_totals() {
+    fn tests_default_block_is_totals_only() {
         let report = test_report_two_modules();
-        let out = render_test_report(&report, true, false);
-        // Both modules are named with their counts.
+        let out = render_tests_summary(&report, false, false);
+        assert!(out.contains("errordash tests: 2 passed, 1 failed, 0 ignored, 0 measured"));
+        assert!(!out.contains("by module:"), "default block must not expand modules");
+    }
+
+    #[test]
+    fn tests_by_module_block_names_modules_and_totals() {
+        let report = test_report_two_modules();
+        let out = render_tests_summary(&report, true, false);
         assert!(out.contains("by module:"));
         assert!(out.contains("tests"));
         assert!(out.contains("tests/it_foo.rs"));
-        // More than one module -> grand totals printed.
         assert!(out.contains("totals: passed 2, failed 1, ignored 0, measured 0"));
     }
 
     #[test]
-    fn tests_summary_single_module_omits_totals() {
+    fn tests_by_module_single_module_omits_totals() {
         let mut report = test_report_two_modules();
-        // Keep only unit records -> a single module. The summary is derived, so
-        // it recomputes from the retained records automatically.
         report.tests.retain(|r| r.target == "src/lib.rs");
-        let out = render_test_report(&report, true, false);
+        let out = render_tests_summary(&report, true, false);
         assert!(out.contains("tests"));
         assert!(!out.contains("\ntotals:"));
     }
@@ -458,8 +488,7 @@ mod tests {
     #[test]
     fn test_report_json_shape() {
         let report = test_report_two_modules();
-        let out = render_test_report(&report, false, false);
-        let v: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+        let v = report.to_json();
         assert_eq!(v["tests"].as_array().unwrap().len(), 3);
         assert_eq!(v["summary"]["totals"]["failed"], 1);
         assert!(v["incomplete_targets"].as_array().unwrap().is_empty());

@@ -2,11 +2,11 @@
 
 ## Purpose and intent
 
-Own the **single input read loop**. Both modes — build diagnostics and
-test-reporting — read the same piped stream, so the read loop must have exactly
-one owner to keep their line accounting consistent. `stream::drive` reads the
-stream once, classifies each line as compiler JSON or human text, and routes it
-to the buckets it was handed. It also owns the stream lifecycle, finishing every
+Own the **single input read loop**. Build diagnostics and test records come from
+the same piped stream, so the read loop must have exactly one owner to keep
+their line accounting consistent. `stream::drive` reads the stream once,
+classifies each line as compiler JSON or human text, and routes it to the
+buckets it was handed. It also owns the stream lifecycle, finishing every
 consumer when the stream ends.
 
 ## Responsibilities
@@ -30,16 +30,19 @@ consumer when the stream ends.
 - An unrecognized line is offered to the test bucket when present; if the test
   bucket reports it consumed the line, it is not skipped; otherwise it is
   counted skipped.
-- `None` for the test bucket is diagnostics-only mode: no text line is offered
-  to a test collector, so the skipped-line accounting is byte-for-byte identical
-  to the pre-router behavior.
+- `None` for the test bucket is diagnostics-only collection: no text line is
+  offered to a test collector, so the skipped-line accounting is byte-for-byte
+  identical to the pre-router behavior. Capture mode, by contrast, always passes
+  a test bucket (so `summary` can report tests); explicit test report modes use
+  the same bucket.
 - At end-of-stream the test bucket's `finish()` is called (finalize a dangling
   panic block, compute incomplete targets), so the caller cannot forget it.
 
 ## Rules and invariants
 
-- This is the only place that reads the input stream; `collect::collect_from_reader`
-  and the test-mode entry both go through it.
+- This is the only place that reads the input stream;
+  `collect::collect_from_reader` (diagnostics-only) and
+  `collect::collect_run_from_reader` (diagnostics + tests) both go through it.
 - The router owns the *combination* decisions (skipped counting depends on
   whether any bucket consumed a line); an individual bucket cannot decide them.
 - Behavior on a bad line never aborts the run: a read error ends ingestion

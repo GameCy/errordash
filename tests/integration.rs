@@ -3,7 +3,7 @@
 //! earlier and are the canonical place to add new end-to-end coverage.
 
 use errordash::{
-    BuildDiagnostics, FilterConfig, Format, collect_from_reader, dedup, render,
+    BuildDiagnostics, FilterConfig, Format, LevelSelection, collect_from_reader, dedup, render,
 };
 
 fn fixture(name: &str) -> String {
@@ -93,9 +93,41 @@ fn level_filter_warnings_only() {
     let input = fixture("sample-cargo-stream.ndjson");
     let ds = collect_from_reader(std::io::Cursor::new(&input));
     let mut cfg = FilterConfig::default();
-    cfg.levels = vec!["warning".into()];
+    cfg.levels = LevelSelection::warnings_only();
     let kept = cfg.apply(all(&ds));
     assert_eq!(kept.len(), 1);
+}
+
+#[test]
+fn cli_errors_only_by_default_and_warnings_opt_in() {
+    let default_out = run_binary(
+        &["--no-store", "--format", "compact"],
+        "sample-cargo-stream.ndjson",
+    );
+    assert!(default_out.contains("E0308"), "errors shown by default:\n{default_out}");
+    assert!(
+        !default_out.contains("unused_variables"),
+        "warnings hidden by default:\n{default_out}"
+    );
+
+    let with_warnings = run_binary(
+        &["--no-store", "--warnings", "--format", "compact"],
+        "sample-cargo-stream.ndjson",
+    );
+    assert!(
+        with_warnings.contains("unused_variables"),
+        "warnings shown with --warnings:\n{with_warnings}"
+    );
+
+    let warnings_only = run_binary(
+        &["--no-store", "--no-errors", "--warnings", "--format", "compact"],
+        "sample-cargo-stream.ndjson",
+    );
+    assert!(
+        !warnings_only.contains("E0308"),
+        "errors suppressed with --no-errors:\n{warnings_only}"
+    );
+    assert!(warnings_only.contains("unused_variables"));
 }
 
 #[test]
@@ -106,10 +138,12 @@ fn workspace_only_keeps_only_inside_root() {
     let ds = collect_from_reader(std::io::Cursor::new(&input));
 
     let mut inside = FilterConfig::default();
+    inside.levels = LevelSelection::all();
     inside.workspace_root = Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     assert_eq!(inside.apply(all(&ds)).len(), 3);
 
     let mut outside = FilterConfig::default();
+    outside.levels = LevelSelection::all();
     outside.workspace_root = Some(std::path::PathBuf::from("/nonexistent/far/away/root"));
     assert_eq!(outside.apply(all(&ds)).len(), 0);
 }
@@ -213,32 +247,47 @@ fn compact_format_lists_locations() {
     let deduped: Vec<_> = dedup(all(&ds))
         .into_iter()
         .collect();
-    let out = render(&deduped, &ds, Format::Compact, true);
+    let out = render(&deduped, Format::Compact, true);
     assert!(out.contains("E0308"));
     assert!(out.contains("E0432"));
     assert!(out.contains("WARNING"));
 }
 
-#[test]
-fn summary_format_counts_by_code_and_file() {
-    let input = fixture("sample-cargo-stream.ndjson");
-    let ds = collect_from_reader(std::io::Cursor::new(&input));
-    let deduped: Vec<_> = dedup(all(&ds)).into_iter().collect();
-    let out = render(&deduped, &ds, Format::Summary, false);
-    assert!(out.contains("by code:"));
-    assert!(out.contains("by file:"));
-    assert!(out.contains("E0308"));
+/// Flatten a grouped diagnostics document into `(file, entry)` pairs.
+fn grouped_entries(v: &serde_json::Value) -> Vec<(String, &serde_json::Value)> {
+    let mut out = Vec::new();
+    if let Some(files) = v.get("files").and_then(|f| f.as_array()) {
+        for f in files {
+            let file = f.get("file").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if let Some(entries) = f.get("diagnostics").and_then(|d| d.as_array()) {
+                for e in entries {
+                    out.push((file.clone(), e));
+                }
+            }
+        }
+    }
+    if let Some(un) = v.get("unattributed").and_then(|u| u.as_array()) {
+        for e in un {
+            out.push((String::new(), e));
+        }
+    }
+    out
 }
 
 #[test]
-fn json_format_emits_array() {
+fn json_format_is_grouped_by_file() {
     let input = fixture("sample-cargo-stream.ndjson");
     let ds = collect_from_reader(std::io::Cursor::new(&input));
     let deduped: Vec<_> = dedup(all(&ds)).into_iter().collect();
-    let out = render(&deduped, &ds, Format::Json, false);
+    let out = render(&deduped, Format::Json, false);
     let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
-    assert!(parsed.is_array());
-    assert_eq!(parsed.as_array().unwrap().len(), 3);
+    assert_eq!(parsed["version"], 2);
+    assert!(parsed.get("files").is_some());
+    assert!(parsed.get("unattributed").is_some());
+    assert_eq!(grouped_entries(&parsed).len(), 3);
+    // Each diagnostic is one line with inline tuples.
+    assert!(out.contains("\"diag\": ["));
+    assert!(out.contains("\"span\": ["));
 }
 
 /// End-to-end **library** flow (T001-F): no binary, no stderr scraping. Capture
@@ -274,12 +323,11 @@ fn library_capture_load_and_refilter() {
         false,
         None,
         false,
-        &errordash::BuildDiagnostics::default(),
         Format::Json,
         false,
     );
     let parsed: serde_json::Value = serde_json::from_str(&out.text).expect("valid json");
-    assert_eq!(parsed.as_array().unwrap().len(), 1);
+    assert_eq!(grouped_entries(&parsed).len(), 1);
 
     // BUG-1 guard is observable for a --workspace-only query that drops all.
     let mut cfg_ws = FilterConfig::default();
@@ -290,7 +338,6 @@ fn library_capture_load_and_refilter() {
         false,
         None,
         false,
-        &errordash::BuildDiagnostics::default(),
         Format::Json,
         false,
     );
@@ -379,21 +426,21 @@ fn capture_stores_dash_and_prints_id() {
 
 #[test]
 fn capture_stores_full_unfiltered_pool() {
-    // Even when the printed view is filtered (--level error), the stored dash
+    // Even when the printed view is errors-only (the default), the stored dash
     // keeps the whole pool so later queries can re-filter freely.
     let dir = temp_store_dir("full");
     let (_, stderr) = run_binary_full(
-        &["--store-dir", dir.to_str().unwrap(), "--level", "error", "--format", "compact"],
+        &["--store-dir", dir.to_str().unwrap(), "--format", "compact"],
         "sample-cargo-stream.ndjson",
     );
     let id = extract_dash_id(&stderr);
     let (out, _) = run_binary_full(
-        &["--dash-id", &id, "--store-dir", dir.to_str().unwrap(), "--format", "json"],
+        &["--dash-id", &id, "--store-dir", dir.to_str().unwrap(), "--warnings", "--json-out"],
         "sample-cargo-stream.ndjson",
     );
     let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
     // Fixture has 2 errors + 1 warning = 3 total (full pool, not just errors).
-    assert_eq!(parsed.as_array().unwrap().len(), 3);
+    assert_eq!(grouped_entries(&parsed["diagnostics"]).len(), 3);
 }
 
 #[test]
@@ -412,15 +459,15 @@ fn query_by_dash_id_replays_code_filter() {
             dir.to_str().unwrap(),
             "--code",
             "E0432",
-            "--format",
-            "json",
+            "--json-out",
         ],
         "sample-cargo-stream.ndjson",
     );
     let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
-    let arr = parsed.as_array().unwrap();
-    assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["code"], "E0432");
+    let entries = grouped_entries(&parsed["diagnostics"]);
+    assert_eq!(entries.len(), 1);
+    // `diag` tuple is [level, code, message].
+    assert_eq!(entries[0].1["diag"][1], "E0432");
 }
 
 #[test]
@@ -439,15 +486,103 @@ fn query_by_dash_id_replays_file_filter() {
             dir.to_str().unwrap(),
             "--file",
             "aggregator",
-            "--format",
-            "json",
+            "--json-out",
         ],
         "sample-cargo-stream.ndjson",
     );
     let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
-    let arr = parsed.as_array().unwrap();
-    assert_eq!(arr.len(), 1);
-    assert!(arr[0]["file"].as_str().unwrap().contains("aggregator"));
+    let entries = grouped_entries(&parsed["diagnostics"]);
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].0.contains("aggregator"));
+}
+
+#[test]
+fn stored_dash_totals_visible_in_query_status_line() {
+    // A warnings-only dash: default query output has nothing to render, so the
+    // status line must report totals from the STORED pool.
+    let dir = temp_store_dir("stored-totals");
+    let (_, stderr) = run_binary_full(
+        &["--store-dir", dir.to_str().unwrap(), "--format", "compact"],
+        "sample-test-run.ndjson",
+    );
+    let id = extract_dash_id(&stderr);
+    let (out, _) = run_binary_full(
+        &["--dash-id", &id, "--store-dir", dir.to_str().unwrap()],
+        "sample-cargo-stream.ndjson",
+    );
+    assert!(out.contains("0 error(s)"), "stored totals wrong:\n{out}");
+    assert!(out.contains("1 warning(s)"), "stored totals wrong:\n{out}");
+    assert!(out.contains("hidden"), "expected hidden hint:\n{out}");
+}
+
+#[test]
+fn json_out_query_includes_full_stored_pool() {
+    let dir = temp_store_dir("stored-json");
+    let (_, stderr) = run_binary_full(
+        &["--store-dir", dir.to_str().unwrap(), "--format", "compact"],
+        "sample-cargo-stream.ndjson",
+    );
+    let id = extract_dash_id(&stderr);
+    let (out, _) = run_binary_full(
+        &["--dash-id", &id, "--store-dir", dir.to_str().unwrap(), "--warnings", "--json-out"],
+        "sample-cargo-stream.ndjson",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(grouped_entries(&parsed["diagnostics"]).len(), 3);
+    assert!(parsed.get("tests").is_none(), "query has no test data");
+}
+
+#[test]
+fn default_output_reports_totals_when_nothing_to_render() {
+    // 0 errors + hidden warnings: the default output must not be silent.
+    let (out, _) = run_binary_full(&["--no-store"], "sample-test-run.ndjson");
+    assert!(
+        out.contains("errordash: 0 error(s), 1 warning(s)"),
+        "expected totals status line:\n{out}"
+    );
+    assert!(out.contains("hidden"), "expected hidden-warnings hint:\n{out}");
+    // And a default tests totals block, since tests were parsed.
+    assert!(out.contains("errordash tests: 1 passed, 1 failed"), "expected tests totals:\n{out}");
+    assert!(!out.contains("by module:"), "default tests block must be totals only:\n{out}");
+}
+
+#[test]
+fn by_module_expands_tests_analytics() {
+    let (out, _) = run_binary_full(&["--no-store", "--by-module"], "sample-test-run.ndjson");
+    assert!(out.contains("by module:"), "expected module analytics:\n{out}");
+    assert!(out.contains("by target:"), "expected target analytics:\n{out}");
+    assert!(out.contains("model::tests"), "expected module name:\n{out}");
+}
+
+#[test]
+fn default_output_status_line_does_not_replace_rendered_errors() {
+    // With errors present, rendered blocks are shown (not just totals).
+    let (out, _) = run_binary_full(&["--no-store"], "sample-cargo-stream.ndjson");
+    assert!(out.contains("error[E0308]"), "rendered errors expected:\n{out}");
+    assert!(
+        !out.contains("0 error(s)"),
+        "status line should only stand in for empty output:\n{out}"
+    );
+}
+
+#[test]
+fn json_out_stays_pure_without_status_or_human_tests_text() {
+    let (out, _) = run_binary_full(&["--no-store", "--json-out"], "sample-test-run.ndjson");
+    let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert_eq!(parsed["diagnostics"]["version"], 2);
+    assert!(parsed.get("tests").is_some(), "tests section expected:\n{out}");
+    assert!(!out.contains("errordash:"), "json must not carry a status line:\n{out}");
+    assert!(!out.contains("tests summary"), "json must not carry a human tests block:\n{out}");
+    // Default JSON summary has totals only.
+    assert!(parsed["tests"]["summary"].get("by_module").is_none());
+}
+
+#[test]
+fn json_out_by_module_includes_analytics() {
+    let (out, _) = run_binary_full(&["--no-store", "--json-out", "--by-module"], "sample-test-run.ndjson");
+    let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid json");
+    assert!(parsed["tests"]["summary"]["by_module"].is_array());
+    assert!(parsed["tests"]["summary"]["by_target"].is_array());
 }
 
 #[test]
@@ -473,5 +608,28 @@ fn query_missing_dash_errors() {
     assert!(
         stderr.contains("no dash found"),
         "stderr was:\n{stderr}"
+    );
+}
+
+#[test]
+fn no_tests_block_when_no_tests_parsed() {
+    let (out, _) = run_binary_full(&["--no-store"], "sample-cargo-stream.ndjson");
+    assert!(out.contains("error[E0308]"), "rendered errors expected:\n{out}");
+    assert!(
+        !out.contains("errordash tests:"),
+        "tests block must be absent when no tests were parsed:\n{out}"
+    );
+}
+
+#[test]
+fn summary_format_is_removed() {
+    // `--format summary` no longer exists; clap rejects it.
+    let (_, stderr) = run_binary_full(
+        &["--no-store", "--format", "summary"],
+        "sample-cargo-stream.ndjson",
+    );
+    assert!(
+        stderr.contains("invalid value") || stderr.contains("possible values"),
+        "expected clap rejection for --format summary, stderr:\n{stderr}"
     );
 }

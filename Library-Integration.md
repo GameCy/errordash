@@ -94,8 +94,8 @@ let dash = load(&store_dir, &dash_id).expect("dash missing (was it cleaned?)");
 // the consumer constructs it directly — no need to go through clap.
 let mut cfg = FilterConfig::default();
 cfg.files = vec!["file1".into()];          // --file file1
-// cfg.codes = vec!["E0308".into()];       // or --code, --level, --match, ...
-// cfg.workspace_only = true;              // re-filter inside the workspace root
+// cfg.codes = vec!["E0308".into()];       // or --code, --match, --warnings, ...
+// cfg.workspace_root = Some(root);        // re-filter inside the workspace root
 
 // Option A — rendered text (what you'd show a human / agent):
 let out = run(

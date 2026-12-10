@@ -18,5 +18,5 @@ pub(crate) mod classify;
 pub(crate) mod collector;
 pub(crate) mod model;
 
-pub(crate) use collector::{Consumed, TestCollector};
-pub(crate) use model::{Counts, TestTargetKind, TestRecord, TestReport};
+pub use collector::{Consumed, TestCollector};
+pub use model::{Counts, TestTargetKind, TestRecord, TestReport};

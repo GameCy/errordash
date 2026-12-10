@@ -1,0 +1,15 @@
+{"reason":"compiler-message","manifest_path":"/home/mastros/Desktop/arx/errordash/Cargo.toml","message":{"$message_type":"diagnostic","message":"unused import: `std::fmt`","code":{"code":"unused_imports"},"level":"warning","spans":[{"file_name":"src/lib.rs","line_start":1,"line_end":1,"column_start":1,"column_end":2,"is_primary":true}],"children":[],"rendered":"warning: unused import: `std::fmt`\n"}}
+{"reason":"build-finished","success":true}
+     Running unittests src/lib.rs (target/debug/deps/errordash-deadbeef)
+running 2 tests
+test model::tests::ok_case ... ok
+test model::tests::bad_case ... FAILED
+
+---- model::tests::bad_case stdout ----
+thread 'model::tests::bad_case' panicked at src/model.rs:10:5:
+assertion `left == right` failed
+
+failures:
+    model::tests::bad_case
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

@@ -3,6 +3,7 @@
 use std::io::BufRead;
 
 use crate::model::Diagnostic;
+use crate::testcollector::TestCollector;
 
 /// The collected result of one build stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -40,6 +41,24 @@ impl BuildDiagnostics {
         self.total_lines == 0
     }
 
+    /// Build totals from an already-collected pool (e.g. a loaded dash), so the
+    /// `summary` format can report the whole pool's counts and histograms.
+    /// The pool is expected to contain diagnostics only; non-error,
+    /// non-warning levels are ignored.
+    pub fn from_pool(pool: &[Diagnostic]) -> Self {
+        let mut out = BuildDiagnostics::default();
+        for d in pool {
+            if d.is_error() {
+                out.errors.push(d.clone());
+            } else if d.is_warning() {
+                out.warnings.push(d.clone());
+            }
+        }
+        out.total_lines = pool.len();
+        out.recognized_lines = pool.len();
+        out
+    }
+
     /// Absorb a diagnostic: count it recognized; bucket error/warning by level.
     pub(crate) fn note_diagnostic(&mut self, d: Diagnostic) {
         self.recognized_lines += 1;
@@ -74,6 +93,24 @@ pub fn collect_from_reader<R: BufRead>(reader: R) -> BuildDiagnostics {
     let mut out = BuildDiagnostics::default();
     crate::stream::drive(reader, &mut out, None);
     out
+}
+
+/// One pass over a stream, yielding both the build diagnostics and the test
+/// records parsed from the same input.
+pub struct CollectedRun {
+    pub diagnostics: BuildDiagnostics,
+    pub tests: TestCollector,
+}
+
+/// Drive a stream once, collecting build diagnostics **and** test-harness
+/// records. This is the capture-mode entry: it always parses test text so the
+/// `summary` format can print both summaries, while the diagnostic result is
+/// identical to the diagnostics-only path (test lines are consumed, not skipped).
+pub fn collect_run_from_reader<R: BufRead>(reader: R) -> CollectedRun {
+    let mut diagnostics = BuildDiagnostics::default();
+    let mut tests = TestCollector::new();
+    crate::stream::drive(reader, &mut diagnostics, Some(&mut tests));
+    CollectedRun { diagnostics, tests }
 }
 
 #[cfg(test)]

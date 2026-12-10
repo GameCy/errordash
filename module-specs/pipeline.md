@@ -27,12 +27,15 @@ single-call capture helper that collects and persists in one step.
   one diagnostic entered, and filtering kept none.
 - `capture` returns `None` for an empty pool and writes no dash in that case;
   otherwise it returns the new dash id alongside the full pool.
+- The pipeline renders diagnostics only. Test collection happens in the same
+  input pass (`collect::collect_run_from_reader`) and its report is rendered by
+  the binary; `run` does not see test records.
 
 ## Rules and invariants
 
 - The pipeline order is fixed; consumers must not reorder stages.
-- Counts shown by the summary come from the post-filter, post-dedup results, not
-  from raw collection totals.
+- The pipeline renders the post-filter/post-dedup diagnostics; the separate
+  diagnostics status line (when the body is empty) reports the total pool.
 - `capture` persists the full combined pool (errors plus warnings), not a
   filtered subset.
 - The library `run` and the CLI share this exact pipeline so their behavior
@@ -44,17 +47,6 @@ single-call capture helper that collects and persists in one step.
   the drop-all signal so callers can warn instead of silently emitting nothing.
 - An empty stream produces no dash and no capture id.
 - `first` on an empty result yields empty output rather than failing.
-
-## Test reporting
-
-A second pipeline is owned here for test-reporting mode:
-**drive the stream → filter/truncate records → assemble report → render**. It is
-exposed as the single public entry `run_test_mode`, which the binary calls, so
-their report output cannot diverge. The diagnostic pipeline above is untouched
-and remains the default; test mode is entered only when the caller explicitly
-selects it. The read loop is shared with the diagnostic path via
-[`stream::drive`](stream.md); the record rules live in
-[testcollector.md](testcollector.md).
 
 ## Child modules
 

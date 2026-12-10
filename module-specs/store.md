@@ -22,6 +22,12 @@ best-effort: an unavailable store never aborts a capture.
   if the directory cannot be created or the write fails.
 - `save_as` writes a dash under a caller-supplied id and returns success/failure.
 - `load` returns `None` when the file is missing or unparseable.
+- The stored dash body uses the same grouped-by-file JSON shape as
+  `--format json` (version 2): `files` groups plus `unattributed`, with the
+  diagnostic header (`version`, `id`, `created_at`, `root`, `source`, `stats`)
+  on top. `Diagnostic` entries keep `rendered` for error context.
+- `version: 1` dashes (flat `diagnostics` array) still load; new dashes are
+  written as version 2.
 - A dash records the workspace root captured at save time, so query-time
   `--workspace-only` can be replayed against the original build root.
 - Ids with digits map to zero-padded `store-NNN.json` files (unpadded beyond
